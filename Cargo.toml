@@ -1,0 +1,48 @@
+[package]
+name = "hc-tabs"
+version = "0.1.0"
+edition = "2021"
+description = "A native Windows TUI client for herdr-core: tabs over the terminals the core keeps alive"
+repository = "https://github.com/mmarcoschambi/hc-tabs"
+license = "MIT"
+readme = "README.md"
+keywords = ["terminal", "tui", "tabs", "windows", "herdr"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_LibraryLoader",
+    "Win32_Media_Audio",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_UI_WindowsAndMessaging",
+] }
+crossterm = "0.28"
+# Columns, not bytes nor code points: alacritty_terminal already resolves it.
+unicode-width = "0.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+alacritty_terminal = "0.24"
+tauri-winrt-notification = "0.8.1"
+
+[features]
+# Frame-timing instrumentation for the benchmark suite (HC_TABS_BENCH). It puts
+# a timestamp in the hot path, so a release build leaves it out unless the
+# feature is asked for: `cargo build --release --features bench`.
+bench = []
+
+[profile.release]
+# "z" optimizes for binary size only: it turns off vectorization and loop
+# unrolling in the two hot loops (the VT parser running per byte, the cell
+# iterator running per cell) and costs more than the few KB it saves.
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

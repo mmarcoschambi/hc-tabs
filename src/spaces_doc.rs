@@ -1,0 +1,265 @@
+//! Projecting the tabs this client manages into the `herdr-app` document.
+//!
+//! The herdr app does not read terminals or labels: it reads one document of the
+//! core (`herdr-app`) that holds its spaces, tabs and layouts, and it writes that
+//! same document when the user creates or moves something from the app. hc-tabs
+//! has to publish its own view there, or the app shows a snapshot that ages from
+//! the last time an external script ran.
+//!
+//! Two clients editing one document means the projection must be **incremental**,
+//! never a replacement: keep every tab and grouping that already exists, rename a
+//! tab that holds a single terminal when its `herdr.tab` changed, drop the tabs
+//! whose terminals are gone, and append a tab for a terminal the document does
+//! not know yet. The document is the app's model; this only reconciles it.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+
+use crate::protocol::types::Terminal;
+
+/// The core document the herdr app reads and writes.
+pub const DOC_NAME: &str = "herdr-app";
+
+/// A 32-hex id, the shape the app writes. Derived from the clock plus a counter so
+/// two ids created in the same instant still differ.
+fn new_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{nanos:016x}{count:016x}")
+}
+
+/// Where a tab goes: `herdr.order` first, then the tabs that never got one.
+fn tab_order(term: &Terminal) -> (u8, u64) {
+    match term
+        .labels
+        .get("herdr.order")
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        Some(order) => (0, order),
+        None => (1, u64::MAX),
+    }
+}
+
+/// The name the app shows: the rename, then the terminal's own name, then its
+/// address.
+fn tab_name(term: &Terminal) -> String {
+    term.labels
+        .get("herdr.tab")
+        .map(|name| name.trim())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .or_else(|| term.name.clone().filter(|name| !name.is_empty()))
+        .unwrap_or_else(|| term.address.clone())
+}
+
+fn block(address: &str) -> Value {
+    json!({"id": new_id(), "type": "block", "content": {"terminal": address}})
+}
+
+fn new_tab(name: &str, addresses: &[String]) -> Value {
+    let id = new_id();
+    let children: Vec<Value> = addresses.iter().map(|addr| block(addr)).collect();
+    json!({"id": id, "name": name, "root": {"id": id, "type": "row", "children": children}})
+}
+
+/// Terminals a tab shows, in document order.
+fn tab_terminals(tab: &Value) -> Vec<String> {
+    let mut found = Vec::new();
+    if let Some(root) = tab.get("root") {
+        collect_terminals(root, &mut found);
+    }
+    found
+}
+
+/// Every terminal under a layout node, however deep the split is.
+///
+/// Reading only the direct children made the terminals of a nested split invisible,
+/// so they were rebuilt as brand-new tabs next to the one that already showed them.
+fn collect_terminals(node: &Value, found: &mut Vec<String>) {
+    if let Some(address) = node
+        .get("content")
+        .and_then(|content| content.get("terminal"))
+        .and_then(Value::as_str)
+    {
+        found.push(address.to_string());
+    }
+    if let Some(children) = node.get("children").and_then(Value::as_array) {
+        for child in children {
+            collect_terminals(child, found);
+        }
+    }
+}
+
+/// Whether this layout node is one row whose children are all terminal blocks,
+/// which is the shape this client writes and can therefore rebuild.
+fn is_flat_row(root: &Value) -> bool {
+    root.get("type").and_then(Value::as_str) == Some("row")
+        && root
+            .get("children")
+            .and_then(Value::as_array)
+            .map(|children| {
+                !children.is_empty()
+                    && children
+                        .iter()
+                        .all(|child| child.get("content").and_then(|c| c.get("terminal")).is_some())
+            })
+            .unwrap_or(false)
+}
+
+fn space_name(term: &Terminal) -> Option<String> {
+    term.labels
+        .get("herdr.space")
+        .map(|space| space.trim())
+        .filter(|space| !space.is_empty())
+        .map(str::to_string)
+}
+
+/// Reconcile the document with the terminals this client knows.
+///
+/// `current` is the document as the core has it right now; the result is the same
+/// document with this client's tabs folded in. Terminals outside a space are left
+/// out, because the app has nowhere to show them.
+pub fn merge(current: &Value, terminals: &[Terminal]) -> Value {
+    let mut by_space: HashMap<String, Vec<&Terminal>> = HashMap::new();
+    for term in terminals {
+        if let Some(space) = space_name(term) {
+            by_space.entry(space).or_default().push(term);
+        }
+    }
+    for terms in by_space.values_mut() {
+        terms.sort_by_key(|term| tab_order(term));
+    }
+
+    let mut spaces: Vec<Value> = Vec::new();
+
+    // Spaces the document already has keep their id, folder and order.
+    for old in current
+        .get("spaces")
+        .and_then(|spaces| spaces.as_array())
+        .cloned()
+        .unwrap_or_default()
+    {
+        let name = old.get("name").and_then(Value::as_str).unwrap_or("");
+        let Some(terms) = by_space.remove(name) else {
+            // No terminal left in it: the space is gone, not empty.
+            continue;
+        };
+
+        let mut represented: HashSet<String> = HashSet::new();
+        let mut tabs: Vec<Value> = Vec::new();
+
+        for tab in old
+            .get("tabs")
+            .and_then(|tabs| tabs.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            let kept: Vec<String> = tab_terminals(&tab)
+                .into_iter()
+                .filter(|address| terms.iter().any(|term| &term.address == address))
+                .collect();
+            if kept.is_empty() {
+                continue;
+            }
+            for address in &kept {
+                represented.insert(address.clone());
+            }
+
+            // A layout the app split keeps its shape: rebuilding it as a single row
+            // of terminals flattened the split and dropped the nested ones.
+            if !is_flat_row(tab.get("root").unwrap_or(&Value::Null)) {
+                tabs.push(tab.clone());
+                continue;
+            }
+
+            // A tab with one terminal follows that terminal's name, so a rename
+            // made here lands in the app; a grouping keeps the name the app gave
+            // it.
+            let name_now = if kept.len() == 1 {
+                terms
+                    .iter()
+                    .find(|term| term.address == kept[0])
+                    .map(|term| tab_name(term))
+                    .unwrap_or_else(|| tab_name_of(&tab))
+            } else {
+                tab_name_of(&tab)
+            };
+
+            let id = tab.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+            // Reuse the block each terminal already had: regenerating ids made the
+            // document look changed on every run, which turned "publish only when
+            // something differs" into "publish on every event".
+            let mut existing: HashMap<String, Value> = HashMap::new();
+            if let Some(children) = tab
+                .get("root")
+                .and_then(|root| root.get("children"))
+                .and_then(Value::as_array)
+            {
+                for child in children {
+                    if let Some(address) = child
+                        .get("content")
+                        .and_then(|content| content.get("terminal"))
+                        .and_then(Value::as_str)
+                    {
+                        existing.insert(address.to_string(), child.clone());
+                    }
+                }
+            }
+            let children: Vec<Value> = kept
+                .iter()
+                .map(|addr| existing.get(addr).cloned().unwrap_or_else(|| block(addr)))
+                .collect();
+            tabs.push(json!({"id": id, "name": name_now, "root": {"id": id, "type": "row", "children": children}}));
+        }
+
+        // Terminals of this space the document did not know about.
+        for term in &terms {
+            if represented.contains(&term.address) {
+                continue;
+            }
+            tabs.push(new_tab(&tab_name(term), &[term.address.clone()]));
+        }
+
+        let mut space = old.clone();
+        space["tabs"] = Value::Array(tabs);
+        spaces.push(space);
+    }
+
+    // Spaces only these terminals know about.
+    let mut unknown: Vec<String> = by_space.keys().cloned().collect();
+    unknown.sort();
+    for name in unknown {
+        let terms = by_space.remove(&name).unwrap_or_default();
+        let tabs: Vec<Value> = terms
+            .iter()
+            .map(|term| new_tab(&tab_name(term), &[term.address.clone()]))
+            .collect();
+        let folder = terms
+            .first()
+            .and_then(|term| term.current_working_dir())
+            .unwrap_or("")
+            .to_string();
+        spaces.push(json!({"id": new_id(), "name": name, "folder": folder, "tabs": tabs}));
+    }
+
+    // The document belongs to the app. Anything at the top level this client does
+    // not own — a version, a theme, whatever the app adds next — has to survive
+    // the merge; rebuilding the object from `spaces` alone deleted it.
+    let mut doc = current.clone();
+    if !doc.is_object() {
+        doc = json!({});
+    }
+    doc["spaces"] = Value::Array(spaces);
+    doc
+}
+
+fn tab_name_of(tab: &Value) -> String {
+    tab.get("name").and_then(Value::as_str).unwrap_or("").to_string()
+}

@@ -1,0 +1,12 @@
+/target
+*.log
+test_out.txt
+test_err.txt
+events_*.txt
+
+# Bench harness output: every run drops a JSON (and sometimes a PNG) here.
+# The decision record RESULTS.md is the only file worth versioning.
+scripts/bench-results/*
+!scripts/bench-results/RESULTS.md
+# Local Pi runtime state
+.atl/
