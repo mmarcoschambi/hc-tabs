@@ -69,12 +69,23 @@ fn a_ctrl_space_prefix_matches_space_and_nothing_else() {
 
 #[test]
 fn the_default_prefix_and_the_direct_shortcuts_still_work() {
-    // Ctrl+A as the prefix, and Ctrl+B free to mean the sidebar.
+    // Ctrl+A as the prefix; Ctrl+B belongs to the pane, and the sidebar is
+    // opened and closed with the prefix: Ctrl+A then b.
     let mut km = KeymapState::with_prefix(KeyCode::Char('a'), KeyModifiers::CONTROL);
     assert_eq!(
         km.handle_key(ctrl(KeyCode::Char('b'))),
-        Some(Action::ToggleSidebar)
+        Some(Action::PassThrough(vec![0x02])),
+        "Ctrl+B must reach the program in the pane, not open the sidebar"
     );
+    assert!(!km.is_prefix_active());
+    assert_eq!(km.handle_key(ctrl(KeyCode::Char('a'))), None);
+    assert!(km.is_prefix_active());
+    assert_eq!(
+        km.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE)),
+        Some(Action::ToggleSidebar),
+        "prefix + b toggles the sidebar"
+    );
+    assert!(!km.is_prefix_active());
     assert_eq!(km.handle_key(ctrl(KeyCode::Char('a'))), None);
     assert!(km.is_prefix_active());
     assert_eq!(

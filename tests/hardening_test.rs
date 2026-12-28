@@ -41,7 +41,7 @@ fn a_header_that_declares_more_than_the_protocol_carries_is_rejected() {
 fn the_merge_keeps_the_top_level_keys_it_does_not_own() {
     let current = json!({"version": 2, "ui": {"theme": "dark"}, "spaces": []});
 
-    let doc = merge(&current, &[term("t1", "work")]);
+    let doc = merge(&current, &[term("t1", "work")], None).0;
 
     assert_eq!(doc["version"], json!(2), "a version the app wrote survives");
     assert_eq!(doc["ui"]["theme"], json!("dark"), "and so does its ui state");
@@ -65,7 +65,7 @@ fn a_nested_split_keeps_its_layout_and_does_not_spawn_a_second_tab() {
         }]
     }]});
 
-    let doc = merge(&current, &[term("t1", "work"), term("t2", "work")]);
+    let doc = merge(&current, &[term("t1", "work"), term("t2", "work")], None).0;
 
     let tabs: &Vec<Value> = doc["spaces"][0]["tabs"].as_array().expect("tabs");
     assert_eq!(

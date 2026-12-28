@@ -122,3 +122,97 @@ fn a_bind_for_a_pane_that_is_gone_leaves_the_current_owner_alone() {
         "and the index still says so"
     );
 }
+
+/// A finished terminal keeps no scrollback.
+///
+/// The grid of a dead tab used to stay exactly as it was: same `Term`, same
+/// history, same pool slot, until eight other tabs arrived or the tab was closed
+/// by hand. A `Term` at 118 columns holds 2.83 KB per scrollback line, so a
+/// finished tab sat on megabytes for output nobody can reach — the program that
+/// could read it is gone. Retiring it keeps the pane (so the notice has a grid to
+/// be drawn in) and drops the history.
+#[test]
+fn a_retired_pane_keeps_no_scrollback() {
+    let (tx, _rx) = channel();
+    let mut pool = PanePool::new();
+    let pane = pool.insert("dead", COLS, ROWS, &tx);
+
+    // Fill the history the way a chatty program would.
+    for i in 0..80 {
+        pane.vt.advance(format!("line {i}\r\n").as_bytes());
+    }
+    pane.vt.scroll_up(10);
+    assert!(
+        pane.vt.display_offset() > 0,
+        "the pane has to hold history before retiring it means anything"
+    );
+    pane.vt.scroll_to_bottom();
+
+    pane.retire();
+
+    pane.vt.scroll_up(10);
+    assert_eq!(
+        pane.vt.display_offset(),
+        0,
+        "a retired pane must not keep the history of a program that already exited"
+    );
+    assert!(
+        pane.unattachable,
+        "a retired pane has to say it cannot be attached, so its notice is not painted over"
+    );
+}
+
+/// Retiring must not be a one-way door.
+///
+/// The core restarts a kept terminal at the same address after a loss, so the pane
+/// that showed the exit notice may be looking at a live program on the next switch.
+/// `begin_attach` is what returns it to the normal path: it clears the flag that
+/// made `apply_output` drop bytes, so the replay is parsed again. A retire that
+/// could not be undone left the tab dead for the rest of the session.
+#[test]
+fn beginning_an_attach_returns_a_retired_pane_to_the_normal_path() {
+    let (tx, _rx) = channel();
+    let mut pool = PanePool::new();
+    let pane = pool.insert("maybe-alive", COLS, ROWS, &tx);
+    pane.retire();
+    assert!(pane.unattachable);
+
+    pane.begin_attach();
+
+    assert!(
+        !pane.unattachable,
+        "the switch has to be able to attach the terminal again"
+    );
+    pane.apply_output(b"alive again\r\n");
+    let content = pane.vt.term.renderable_content();
+    let drawn: String = content.display_iter.map(|cell| cell.c).collect();
+    assert!(
+        drawn.contains("alive again"),
+        "a pane that is attaching again must parse its replay: {drawn:?}"
+    );
+}
+
+/// Bytes still in flight for a retired pane must not draw over its notice.
+///
+/// While the stream is still open the pane counts as live, so the frames the core
+/// had already queued are routed here after the `finished` event was handled. The
+/// grid at that point holds the reason the program exited; appending output to it
+/// would corrupt the only thing telling the user what happened, and nothing would
+/// repaint it.
+#[test]
+fn a_retired_pane_ignores_bytes_still_in_flight() {
+    let (tx, _rx) = channel();
+    let mut pool = PanePool::new();
+    let pane = pool.insert("dead", COLS, ROWS, &tx);
+    pane.vt.advance(b"old output\r\n");
+    pane.retire();
+
+    pane.apply_output(b"bytes that were already queued\r\n");
+
+    let content = pane.vt.term.renderable_content();
+    let drawn: String = content.display_iter.map(|cell| cell.c).collect();
+    assert!(
+        !drawn.contains("queued"),
+        "a retired grid must stay as it was: {drawn:?}"
+    );
+}

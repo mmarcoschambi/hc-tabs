@@ -9,6 +9,13 @@
 //! (`AttachResult` and the stream auto-adopt that beats it) used to answer it
 //! differently: the second one only existed to send an unconditional resize, and
 //! that frame was the redundant one.
+//!
+//! The other half of an attach is knowing which answer on channel 0 belongs to it:
+//! see [`PendingAttaches`].
+
+use std::collections::HashMap;
+
+use crate::protocol::types::{AttachResult, JsonRpcError, JsonRpcResponse};
 
 /// The size this client last imposed on a pane, and the size the core reported
 /// at that same moment.
@@ -38,5 +45,68 @@ pub fn needs_resize(imposed: Option<Imposed>, target: (u16, u16), core: Option<(
             imposed_size != target || seen_size != core_size
         }
         _ => true,
+    }
+}
+
+/// What the core said about one `terminal.attach`.
+pub enum AttachAnswer {
+    /// The stream to draw, bound to its channel.
+    Attached(Box<AttachResult>),
+    /// The pane cannot be attached: show why instead of an empty viewport.
+    Failed(JsonRpcError),
+}
+
+/// The `terminal.attach` requests this client sent and has not answered yet.
+///
+/// Channel 0 carries every RPC answer there is, so a frame on it is not news by
+/// itself: it is the answer to *one* request. Without the request id, a failed
+/// `doc.set` — an error with `result: None`, exactly like a failed attach — was
+/// read as an attach error and painted "this terminal cannot be attached" over
+/// the tab in front while its stream kept running.
+#[derive(Debug, Default)]
+pub struct PendingAttaches {
+    by_id: HashMap<u64, String>,
+}
+
+impl PendingAttaches {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Remember that request `id` asks to attach `address`.
+    pub fn insert(&mut self, id: u64, address: &str) {
+        self.by_id.insert(id, address.to_string());
+    }
+
+    /// The answer `payload` gives, when it is the answer to an attach this client
+    /// is still waiting for: the terminal it went to, and what the core said.
+    ///
+    /// The request is claimed before the payload is read, so an unreadable answer
+    /// to a tracked attach cannot sit in the map forever.
+    pub fn take_answer(&mut self, payload: &[u8]) -> Option<(String, AttachAnswer)> {
+        let res = serde_json::from_slice::<JsonRpcResponse<serde_json::Value>>(payload).ok()?;
+        let address = self.by_id.remove(&res.id?)?;
+        match (res.result, res.error) {
+            (_, Some(err)) => Some((address, AttachAnswer::Failed(err))),
+            (Some(value), None) => serde_json::from_value::<AttachResult>(value)
+                .ok()
+                .map(|att| (address, AttachAnswer::Attached(Box::new(att)))),
+            (None, None) => None,
+        }
+    }
+
+    /// Drop the requests for `address`: its terminal is gone, so nothing can
+    /// answer them any more.
+    pub fn forget_terminal(&mut self, address: &str) {
+        self.by_id.retain(|_, pending| pending != address);
+    }
+
+    /// How many attaches this client is still waiting for.
+    pub fn len(&self) -> usize {
+        self.by_id.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
     }
 }

@@ -146,7 +146,7 @@ fn a_styled_run_announces_its_attribute_once() {
 
     assert_eq!(visible(&row), "boldrun");
     assert_eq!(
-        row.matches("\x1b[1m").count(),
+        row.matches("\x1b[0;1m").count(),
         1,
         "one bold escape for the whole run: {:?}",
         row.escape_debug().to_string()
@@ -161,7 +161,7 @@ fn a_style_change_still_emits_its_escape() {
     let row = viewport(&red_then_plain, FIRST_TERM_ROW);
     assert_eq!(visible(&row), "AB", "both cells are still painted");
     assert_eq!(
-        row.matches("\x1b[31m").count(),
+        row.matches("\x1b[0;31m").count(),
         1,
         "the red cell announces its colour: {:?}",
         row.escape_debug().to_string()
@@ -177,14 +177,14 @@ fn a_style_change_still_emits_its_escape() {
     let row = viewport(&plain_then_red, FIRST_TERM_ROW);
     assert_eq!(visible(&row), "AB");
     assert_eq!(
-        row.matches("\x1b[31m").count(),
+        row.matches("\x1b[0;31m").count(),
         1,
         "the colour change is still announced: {:?}",
         row.escape_debug().to_string()
     );
     let after_a = &row[row.find('A').expect("A is painted")..];
     assert!(
-        after_a[1..].contains("\x1b[31m"),
+        after_a[1..].contains("\x1b[0;31m"),
         "the red cell needs its escape before the glyph: {:?}",
         row.escape_debug().to_string()
     );

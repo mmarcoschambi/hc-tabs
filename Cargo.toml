@@ -13,6 +13,7 @@ categories = ["command-line-utilities"]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_Threading",
@@ -22,6 +23,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Media_Audio",
     "Win32_System_Diagnostics_Debug",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Controls",
 ] }
 crossterm = "0.28"
 # Columns, not bytes nor code points: alacritty_terminal already resolves it.
@@ -30,6 +32,10 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 alacritty_terminal = "0.24"
 tauri-winrt-notification = "0.8.1"
+
+[dev-dependencies]
+# Property tests: the invariants below hold for arbitrary input, not for examples.
+proptest = "1"
 
 [features]
 # Frame-timing instrumentation for the benchmark suite (HC_TABS_BENCH). It puts

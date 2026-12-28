@@ -6,6 +6,9 @@ pub enum Action {
     NextTab,
     PrevTab,
     NewTerminal,
+    /// A throwaway terminal window on the active tab's directory: no tab, no
+    /// name, nothing the core has to keep alive.
+    NewQuickTerminal,
     /// Answer "yes" to the confirmation an agent is blocked on.
     AcceptPrompt,
     /// Answer "no" to it.
@@ -145,8 +148,8 @@ impl KeymapState {
             && event.modifiers.contains(KeyModifiers::ALT);
 
         // The configured prefix wins over every direct shortcut, and it is checked
-        // first: with `prefix = "ctrl+b"` the sidebar shortcut would otherwise fire
-        // and the prefix could never be typed at all.
+        // first: a direct shortcut spelling the same key as the prefix would
+        // otherwise fire and the prefix could never be typed at all.
         if !is_altgr && !self.prefix_active && self.is_prefix_key(&event) {
             self.prefix_active = true;
             return None;
@@ -189,9 +192,8 @@ impl KeymapState {
                 KeyCode::PageDown if event.modifiers.contains(KeyModifiers::SHIFT) => {
                     return Some(Action::ScrollDown(15));
                 }
-                KeyCode::Char('b') if event.modifiers.contains(KeyModifiers::CONTROL) => {
-                    return Some(Action::ToggleSidebar);
-                }
+                // Ctrl+B belongs to the program in the pane (backward-char in
+                // many prompts): the sidebar toggles only with the prefix + b.
                 // Direct paste shortcuts: Ctrl+Shift+V, Shift+Insert, Ctrl+V
                 KeyCode::Char(c)
                     if (c == 'v' || c == 'V')
@@ -238,7 +240,7 @@ impl KeymapState {
             // Double prefix or prefix + letter sends literal character to PTY (e.g. Ctrl+A Ctrl+A or Ctrl+A a)
             if self.is_prefix_key(&event)
                 || match (self.prefix_code, event.code) {
-                    (KeyCode::Char(pc), KeyCode::Char(ec)) => pc.to_ascii_lowercase() == ec.to_ascii_lowercase(),
+                    (KeyCode::Char(pc), KeyCode::Char(ec)) => pc.eq_ignore_ascii_case(&ec),
                     _ => false,
                 }
             {
@@ -263,39 +265,42 @@ impl KeymapState {
                 KeyCode::Char('0') => Some(Action::SelectTab(9)),
                 // 'n' opens a tab; NextTab stays on Right, Ctrl+Tab and
                 // Ctrl+PageDown, and PrevTab on Left, Ctrl+Shift+Tab and 'p'.
-                KeyCode::Char(c) if c.to_ascii_lowercase() == 'n' => Some(Action::NewTerminal),
+                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'n') => Some(Action::NewTerminal),
+                // 'o' opens a window *outside* this client: a shell for one
+                // command, with no tab, no name and nothing to restore.
+                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'o') => Some(Action::NewQuickTerminal),
                 KeyCode::Right => Some(Action::NextTab),
                 KeyCode::BackTab => Some(Action::PrevTab),
-                KeyCode::Char(c) if c.to_ascii_lowercase() == 'p' => Some(Action::PrevTab),
+                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'p') => Some(Action::PrevTab),
                 KeyCode::Left => Some(Action::PrevTab),
                 // Answering the dialog an agent waits on: `y` accepts, `Y`
                 // (shift) refuses. Both only act while the tab reports `blocked`.
                 // Not `a`: it is the prefix itself, and prefix + a is "send 0x01".
                 KeyCode::Char('y') => Some(Action::AcceptPrompt),
                 KeyCode::Char('Y') => Some(Action::RejectPrompt),
-                KeyCode::Char(c) if c.to_ascii_lowercase() == 'u' => Some(Action::ScrollUp(15)),
+                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'u') => Some(Action::ScrollUp(15)),
                 KeyCode::PageUp => Some(Action::ScrollUp(15)),
                 KeyCode::PageDown => Some(Action::ScrollDown(15)),
-                KeyCode::Char(c) if c.to_ascii_lowercase() == 'b' || c.to_ascii_lowercase() == 'e' => {
+                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'b') || c.eq_ignore_ascii_case(&'e') => {
                     Some(Action::ToggleSidebar)
                 }
-                KeyCode::Char(c) if c.to_ascii_lowercase() == 's' => Some(Action::FocusSidebar),
-                KeyCode::Char(c) if c.to_ascii_lowercase() == 't' => Some(Action::FocusTerminal),
+                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'s') => Some(Action::FocusSidebar),
+                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'t') => Some(Action::FocusTerminal),
                 // 'c' is the tmux spelling and still opens a tab.
-                KeyCode::Char(c) if c.to_ascii_lowercase() == 'c' => Some(Action::NewTerminal),
+                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'c') => Some(Action::NewTerminal),
                 // tmux/screen rename: prefix + ',' . 'r' is free here and reads
                 // as "rename" for the people who reach for it.
-                KeyCode::Char(c) if c == ',' || c.to_ascii_lowercase() == 'r' => {
+                KeyCode::Char(c) if c == ',' || c.eq_ignore_ascii_case(&'r') => {
                     Some(Action::RenameActiveTab)
                 }
-                KeyCode::Char(c) if c.to_ascii_lowercase() == 'v' => Some(Action::Paste),
-                KeyCode::Char(c) if c.to_ascii_lowercase() == 'x' || c.to_ascii_lowercase() == 'k' => {
+                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'v') => Some(Action::Paste),
+                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'x') || c.eq_ignore_ascii_case(&'k') => {
                     Some(Action::CloseActiveTerminal)
                 }
-                KeyCode::Char(c) if c.to_ascii_lowercase() == 'd' || c.to_ascii_lowercase() == 'q' => {
+                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'d') || c.eq_ignore_ascii_case(&'q') => {
                     Some(Action::DetachClient)
                 }
-                KeyCode::Char(c) if c.to_ascii_lowercase() == 'l' || c == '\x0c' => {
+                KeyCode::Char(c) if c.eq_ignore_ascii_case(&'l') || c == '\x0c' => {
                     Some(Action::ForceRedraw)
                 }
                 _ => None,
@@ -321,7 +326,7 @@ fn encode_key_to_vt(event: KeyEvent) -> Option<Vec<u8>> {
                 c.to_string().into_bytes()
             } else if mods.contains(KeyModifiers::CONTROL) {
                 let lower = c.to_ascii_lowercase();
-                if (b'a'..=b'z').contains(&(lower as u8)) {
+                if lower.is_ascii_lowercase() {
                     vec![lower as u8 - b'a' + 1]
                 } else {
                     match c {
@@ -413,15 +418,15 @@ mod tests {
         // mode with it, so the client must not eat it.
         assert_eq!(
             km.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT)),
-            Some(Action::PassThrough(b"[Z".to_vec()))
+            Some(Action::PassThrough(b"\x1b[Z".to_vec()))
         );
         assert_eq!(
             km.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)),
-            Some(Action::PassThrough(b"[Z".to_vec()))
+            Some(Action::PassThrough(b"\x1b[Z".to_vec()))
         );
         assert_eq!(
             km.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE)),
-            Some(Action::PassThrough(b"[Z".to_vec()))
+            Some(Action::PassThrough(b"\x1b[Z".to_vec()))
         );
 
         // Ctrl + PageDown -> NextTab
@@ -631,6 +636,27 @@ mod tests {
         assert_eq!(
             km.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE)),
             Some(Action::NewTerminal)
+        );
+    }
+
+    /// A throwaway shell is one key away, and it is not a tab: `o` stays out of
+    /// the way of `n` and `c`, which do create one.
+    #[test]
+    fn test_prefix_opens_a_quick_terminal_window() {
+        let mut km = KeymapState::new();
+        let prefix_code = km.prefix_code;
+        let prefix_mods = km.prefix_mods;
+
+        assert_eq!(km.handle_key(KeyEvent::new(prefix_code, prefix_mods)), None);
+        assert_eq!(
+            km.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE)),
+            Some(Action::NewQuickTerminal)
+        );
+
+        // The same key without the prefix belongs to the program in the pane.
+        assert_eq!(
+            km.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE)),
+            Some(Action::PassThrough(b"o".to_vec()))
         );
     }
 

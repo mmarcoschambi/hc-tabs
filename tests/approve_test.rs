@@ -233,8 +233,14 @@ fn the_bar_draws_the_button_in_the_columns_it_hit_tests() {
     );
     assert!(bar.contains("Allow guarded git push?"), "the question is shown: {bar:?}");
 
-    // And the click lands there: same terminals, same start column.
-    let start = tabstrip::drawn_tabs_end(&terminals, 0, &alerts, 0, COLS as usize) + 4;
+    // And the click lands there: same terminals, same start column, from the
+    // strip the renderer would have drawn.
+    let widths = tabstrip::tab_widths(&terminals, 0, &alerts, 0);
+    let strip = tabstrip::StripFrame::new(
+        &widths,
+        tabstrip::layout(&widths, 0, COLS as usize - tabstrip::NEW_TAB_WIDTH),
+    );
+    let start = strip.total_col() + tabstrip::NEW_TAB_WIDTH;
     let (idx, hint) = approve::hint(&terminals, start, COLS as usize).expect("a hint fits");
     assert_eq!(idx, 1);
     assert!(

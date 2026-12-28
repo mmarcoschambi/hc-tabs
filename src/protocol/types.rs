@@ -38,6 +38,11 @@ pub struct Terminal {
     pub state: String,
     #[serde(default)]
     pub status: Option<Status>,
+    /// Agent sessions the core tracks by id, as in
+    /// `{"ses_abc":{"app":"opencode","state":"idle"}}`. The id is the
+    /// session the agent is running, which is what `herdr.session` pins.
+    #[serde(default)]
+    pub records: HashMap<String, Status>,
     #[serde(default)]
     pub labels: HashMap<String, String>,
     #[serde(default)]

@@ -14,8 +14,12 @@ pub fn display_width(text: &str) -> usize {
 
 /// Columns a single character occupies: two for CJK and emoji, zero for a combining
 /// mark, one for everything else.
+///
+/// Control characters have no glyph width of their own; they count one here because
+/// `UnicodeWidthStr::width` counts them one, and the two measures have to agree or a
+/// truncation adds up differently from the width the caller reserved.
 pub fn char_width(c: char) -> usize {
-    UnicodeWidthChar::width(c).unwrap_or(0)
+    UnicodeWidthChar::width(c).unwrap_or(1)
 }
 
 /// Cut `text` to at most `max` columns, with `…` where it was cut.
@@ -27,11 +31,17 @@ pub fn truncate(text: &str, max: usize) -> String {
         return text.to_string();
     }
 
-    let budget = max.saturating_sub(1); // the ellipsis itself takes one column
+    if max == 0 {
+        // Not even the ellipsis fits: an empty string is the only honest answer, and
+        // it is the difference between "cut to n columns" and "cut to n or one more".
+        return String::new();
+    }
+
+    let budget = max - 1; // the ellipsis itself takes one column
     let mut out = String::new();
     let mut used = 0;
     for ch in text.chars() {
-        let step = UnicodeWidthChar::width(ch).unwrap_or(0);
+        let step = char_width(ch);
         if used + step > budget {
             break;
         }
@@ -40,4 +50,19 @@ pub fn truncate(text: &str, max: usize) -> String {
     }
     out.push('…');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The per-character measure and the string measure have to be the same number,
+    /// or truncating to n columns can produce text wider than n.
+    #[test]
+    fn char_width_sums_to_display_width() {
+        for text in ["plain", "日本語", "📁 src", "e\u{301}", "a\u{0}b", "tab\there", "\u{7f}"] {
+            let sum: usize = text.chars().map(char_width).sum();
+            assert_eq!(sum, display_width(text), "{text:?}");
+        }
+    }
 }

@@ -28,10 +28,10 @@ pub fn perform_handshake(
         .map_err(|e| Error::new(ErrorKind::InvalidData, format!("bad handshake JSON: {}, line={}", e, line)))?;
 
     if let Some(err) = res.error {
-        return Err(Error::new(
-            ErrorKind::Other,
-            format!("hello RPC error {}: {}", err.code, err.message),
-        ));
+        return Err(Error::other(format!(
+            "hello RPC error {}: {}",
+            err.code, err.message
+        )));
     }
 
     let hello = res.result.ok_or_else(|| {

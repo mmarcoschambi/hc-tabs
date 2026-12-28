@@ -205,11 +205,20 @@ impl NotificationManager {
         // exactly "working" missed the common idle -> done and skipped-event
         // cases, which is why only a finished process ever notified.
         //
+        // Agents finish a turn in two cycles: working -> done -> idle (AGY,
+        // Pi) alerts on "done", and working -> idle (OpenCode's Herdr
+        // integration, which never emits "done") alerts on the drop to
+        // "idle". Only a working -> idle drop alerts, so done -> idle,
+        // blocked -> idle and error -> idle never double-notify.
+        //
         // A first observation is not a transition, so a launch that finds agents
         // already done does not fire a burst of toasts.
         let actionable = match prev_state.as_deref() {
             None => false,
-            Some(prev) => matches!(new_state, "done" | "blocked" | "error") && prev != new_state,
+            Some(prev) => {
+                (matches!(new_state, "done" | "blocked" | "error") && prev != new_state)
+                    || (prev == "working" && new_state == "idle")
+            }
         };
 
         crate::log_debug!(
@@ -424,8 +433,45 @@ mod tests {
         let mut mgr = manager();
         assert_eq!(sees(&mut mgr, &["done", "done"]), vec![false, false]);
         let mut mgr = manager();
-        assert_eq!(sees(&mut mgr, &["working", "idle"]), vec![false, false]);
-        let mut mgr = manager();
         assert_eq!(sees(&mut mgr, &["working", "working"]), vec![false, false]);
+        let mut mgr = manager();
+        assert_eq!(sees(&mut mgr, &["idle"]), vec![false]);
+        let mut mgr = manager();
+        assert_eq!(sees(&mut mgr, &["idle", "idle"]), vec![false, false]);
+    }
+
+    /// OpenCode's Herdr integration only emits "working", "idle" and
+    /// "blocked" — it never emits "done" — so a turn completing is a
+    /// working -> idle transition and must alert.
+    #[test]
+    fn working_to_idle_alerts() {
+        let mut mgr = manager();
+        assert_eq!(
+            sees(&mut mgr, &["idle", "working", "idle"]),
+            vec![false, false, true],
+            "OpenCode turn completion (working -> idle) must alert"
+        );
+    }
+
+    /// Agents that emit working -> done -> idle already alerted on "done";
+    /// the trailing "idle" must not alert again.
+    #[test]
+    fn done_to_idle_does_not_double_alert() {
+        let mut mgr = manager();
+        assert_eq!(
+            sees(&mut mgr, &["idle", "working", "done", "idle"]),
+            vec![false, false, true, false]
+        );
+    }
+
+    /// Leaving "blocked" for "idle" must not alert again: the blocked
+    /// transition already alerted.
+    #[test]
+    fn blocked_to_idle_does_not_double_alert() {
+        let mut mgr = manager();
+        assert_eq!(
+            sees(&mut mgr, &["working", "blocked", "idle"]),
+            vec![false, true, false]
+        );
     }
 }

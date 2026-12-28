@@ -17,8 +17,10 @@
 //
 //     copy this file to %USERPROFILE%\.pi\agent\extensions\hc-session-label.ts
 //
-// HC_TERMINAL_ID is set by herdr-core inside a terminal and PI_SESSION_ID is set
-// by Pi, so nothing here guesses.
+// HC_TERMINAL_ID is set by herdr-core inside a terminal, and the session id is
+// read from the session itself. It is *not* `PI_SESSION_ID`: Pi only exports
+// that to the children of its bash tool, never to an extension's own process, so
+// reading it here silently labelled nothing on every session.
 
 import { spawn } from "node:child_process";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -37,10 +39,11 @@ function labelTerminal(terminal: string, session: string): void {
 }
 
 export default function (pi: ExtensionAPI) {
-  pi.on("session_start", async () => {
+  pi.on("session_start", (_event, ctx) => {
     const terminal = process.env.HC_TERMINAL_ID;
-    const session = process.env.PI_SESSION_ID;
-    if (!terminal || !session) return;
+    if (!terminal) return;
+    const session = ctx.sessionManager.getSessionId();
+    if (!session) return;
     labelTerminal(terminal, session);
   });
 }

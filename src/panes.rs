@@ -7,10 +7,10 @@
 //! per tab removes all three, and this pool is what makes "alive" bounded: at most
 //! `MAX_LIVE_PANES` terminals stay resident, the least recently used one is
 //! evicted (its `Term` dropped and its channel closed) when a new tab needs a
-//! slot, and the history each `Term` keeps is capped by `vt::SCROLLBACK_LINES`.
+//! slot, and the history each `Term` keeps is capped by `vt::scrollback_lines()`.
 //!
 //! The block on the client's own monitor is not fully free, so the tunables here
-//! are the whole RAM story: `MAX_LIVE_PANES * SCROLLBACK_LINES`.
+//! are the whole RAM story: `MAX_LIVE_PANES * vt::scrollback_lines()`.
 //!
 //! This module is pure state and lifecycle: it never parses a frame, never writes
 //! to the terminal and never touches the RPC pipe. Everything that has to leave
@@ -25,9 +25,17 @@ use crate::vt::{VtEmulator, VtEvent};
 
 /// How many visited tabs keep a live emulator and stream at once.
 ///
-/// Each one costs up to `vt::SCROLLBACK_LINES` of scrollback plus one core
-/// channel, so this is the number that bounds the pool.
-pub const MAX_LIVE_PANES: usize = 8;
+/// Each one costs up to `vt::scrollback_lines()` of scrollback plus one core
+/// channel, so this is the number that bounds the pool: at the default 500 lines
+/// a filled pane is 1.42 MB, which puts the pool's ceiling at 5.7 MB instead of the
+/// 43.8 MB eight panes cost at 2000 lines. `HC_TABS_HISTORY` moves that number —
+/// raising it moves the ceiling with it, up to `4 * vt::MAX_HISTORY_LINES`.
+///
+/// Four is the point where the cap stops being free: a tab evicted from the pool
+/// has to re-attach when the user comes back, and that costs one replay. Keeping
+/// eight resident bought three extra tabs that would survive without a replay and
+/// charged five tabs' worth of history for them.
+pub const MAX_LIVE_PANES: usize = 4;
 
 /// How many "already closed" channel ids stay remembered.
 ///
@@ -40,8 +48,11 @@ pub const MAX_CLOSED_CHANNELS: usize = 128;
 /// How many replay bytes a channel may buffer before its `AttachResult` arrives.
 ///
 /// The window is one RPC round trip, so a normal replay never reaches this; it is
-/// a runaway guard, never a limit the client plans around.
-pub const MAX_EARLY_BYTES: usize = 4 * 1024 * 1024;
+/// a runaway guard, never a limit the client plans around. One MiB sits four times
+/// above the largest replay the pool asks for (500 lines of scrollback for one
+/// pane), so an attach that never answers costs a quarter of what four MiB did
+/// while a real replay still fits with room to spare.
+pub const MAX_EARLY_BYTES: usize = 1024 * 1024;
 
 /// How many channels may wait for their `AttachResult` at once.
 ///
@@ -145,7 +156,43 @@ impl PaneState {
     /// Parsing is the cheap half of a byte: the render is what costs frames, and a
     /// background pane never asks for one.
     pub fn apply_output(&mut self, payload: &[u8]) {
+        // A retired grid holds the notice for a program that exited. Bytes the core
+        // had already queued for its stream would draw over that notice, and nothing
+        // would repaint it: the program that produced them is gone, so the notice is
+        // the correct screen. Dropping them loses nothing, because the moment the
+        // core closes the stream the pane re-attaches on the next switch and the
+        // replay replaces the whole screen anyway.
+        if self.unattachable {
+            return;
+        }
         self.vt.advance(payload);
+    }
+
+    /// Retire a pane whose program has exited.
+    ///
+    /// The pane stays — it owns the grid the notice is drawn in, and the tab is
+    /// still on the strip — but its history goes. A `Term` keeps 2.83 KB per
+    /// scrollback line at 118 columns, and that history is unreachable the moment
+    /// the program that could scroll it is gone: leaving it in place cost the pool
+    /// slot the same megabytes a live tab costs, for output no key can bring back.
+    ///
+    /// `unattachable` is the flag the notice depends on: it makes `apply_output`
+    /// drop the bytes still queued for the dead program's stream. It does not stop
+    /// a switch from attaching — the core restarts a kept terminal at the same
+    /// address after a loss, and the attach is the only thing that proves liveness.
+    pub fn retire(&mut self) {
+        self.vt.reset_state();
+        // The channel is left alone on purpose: while it is still open the pane reads
+        // as live, so nothing re-attaches and the notice stays on screen. When the
+        // stream does close, the normal release path clears the channel and the pool's
+        // index together, and the next switch attaches as usual.
+        self.sync_output_active = false;
+        self.sync_output_start = None;
+        self.automatic_input = false;
+        self.unattachable = true;
+        self.has_rendered_first_paint = false;
+        self.last_attach_time = None;
+        self.last_pty_time = None;
     }
 
     /// Forget the synchronization state of a stream that is gone.

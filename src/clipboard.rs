@@ -139,17 +139,19 @@ pub fn get_clipboard_image_path() -> Option<String> {
             return None;
         }
 
-        let gdiplus = LoadLibraryA(b"gdiplus.dll\0".as_ptr());
+        let gdiplus = LoadLibraryA(c"gdiplus.dll".as_ptr().cast());
         if gdiplus.is_null() {
             CloseClipboard();
             return None;
         }
 
-        let startup_proc = GetProcAddress(gdiplus, b"GdiplusStartup\0".as_ptr());
-        let shutdown_proc = GetProcAddress(gdiplus, b"GdiplusShutdown\0".as_ptr());
-        let create_bitmap_proc = GetProcAddress(gdiplus, b"GdipCreateBitmapFromHBITMAP\0".as_ptr());
-        let save_image_proc = GetProcAddress(gdiplus, b"GdipSaveImageToFile\0".as_ptr());
-        let dispose_image_proc = GetProcAddress(gdiplus, b"GdipDisposeImage\0".as_ptr());
+        let startup_proc = GetProcAddress(gdiplus, c"GdiplusStartup".as_ptr().cast());
+        let shutdown_proc = GetProcAddress(gdiplus, c"GdiplusShutdown".as_ptr().cast());
+        let create_bitmap_proc = GetProcAddress(gdiplus, c"GdipCreateBitmapFromHBITMAP".as_ptr().cast());
+        let save_image_proc = GetProcAddress(gdiplus, c"GdipSaveImageToFile".as_ptr().cast());
+        let dispose_image_proc = GetProcAddress(gdiplus, c"GdipDisposeImage".as_ptr().cast());
+
+        type FarProc = unsafe extern "system" fn() -> isize;
 
         let (startup, shutdown, create_bitmap, save_image, dispose_image): (
             GdiplusStartupFn,
@@ -159,11 +161,11 @@ pub fn get_clipboard_image_path() -> Option<String> {
             GdipDisposeImageFn,
         ) = match (startup_proc, shutdown_proc, create_bitmap_proc, save_image_proc, dispose_image_proc) {
             (Some(s), Some(sd), Some(cb), Some(si), Some(di)) => (
-                std::mem::transmute(s),
-                std::mem::transmute(sd),
-                std::mem::transmute(cb),
-                std::mem::transmute(si),
-                std::mem::transmute(di),
+                std::mem::transmute::<FarProc, GdiplusStartupFn>(s),
+                std::mem::transmute::<FarProc, GdiplusShutdownFn>(sd),
+                std::mem::transmute::<FarProc, GdipCreateBitmapFromHBITMAPFn>(cb),
+                std::mem::transmute::<FarProc, GdipSaveImageToFileFn>(si),
+                std::mem::transmute::<FarProc, GdipDisposeImageFn>(di),
             ),
             _ => {
                 CloseClipboard();
@@ -185,7 +187,7 @@ pub fn get_clipboard_image_path() -> Option<String> {
         }
 
         let mut gdip_bitmap = std::ptr::null_mut();
-        let status = create_bitmap(h_bitmap as *mut c_void, std::ptr::null_mut(), &mut gdip_bitmap);
+        let status = create_bitmap(h_bitmap, std::ptr::null_mut(), &mut gdip_bitmap);
         CloseClipboard();
 
         if status != 0 || gdip_bitmap.is_null() {

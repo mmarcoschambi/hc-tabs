@@ -253,6 +253,32 @@ fn replay_waiting_for_an_attach_that_never_comes_is_bounded() {
     assert_eq!(pool.early_len(MAX_EARLY_CHANNELS as u32 + 3), 1);
 }
 
+/// The byte cap per waiting channel is 1 MiB: a replay that would cross it is
+/// refused whole, and the bytes already kept stay intact for the bind to drain.
+///
+/// The cap is a runaway guard, not a working limit — a 500-line pane replays a
+/// quarter of this — so the cost of being wrong is a replay cut short, never a
+/// missing frame.
+#[test]
+fn a_replay_that_would_cross_one_mebibyte_is_refused() {
+    const MIB: usize = 1024 * 1024;
+    let (tx, _rx) = event_channel();
+    let mut pool = PanePool::new();
+
+    pool.buffer_early(7, &vec![b'x'; MIB]);
+    pool.buffer_early(7, b"tail");
+
+    assert_eq!(
+        pool.early_len(7),
+        1,
+        "the frame that would cross the cap is refused, not truncated"
+    );
+
+    pool.insert("t0", COLS, ROWS, &tx);
+    let drained = pool.bind_channel("t0", 7, COLS, ROWS);
+    assert_eq!(drained.bytes, MIB, "what fit under the cap is kept");
+}
+
 #[test]
 fn closed_channel_ids_are_remembered_but_bounded() {
     let mut pool = PanePool::new();

@@ -23,6 +23,91 @@ use crate::protocol::types::Terminal;
 /// The core document the herdr app reads and writes.
 pub const DOC_NAME: &str = "herdr-app";
 
+/// A space being renamed: every terminal labelled `from` becomes `to`, and the
+/// document's entry has to follow them.
+///
+/// The core has no space at all — a space is a label on each terminal plus an entry
+/// in this document — so a rename is a rewrite of the labels and a reconciliation of
+/// the document. Passed to [`merge`] it makes the entry keep its id, its folder and
+/// its layouts instead of being deleted as "gone" and rebuilt from a cwd.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rename {
+    pub from: String,
+    pub to: String,
+}
+
+/// Why a rename was not done. Every one of them is decided before anything is
+/// written, because half a rename is a space split in two.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenameError {
+    /// An empty name would leave those terminals in no space at all.
+    Empty,
+    /// Renaming a space to itself is not an edit.
+    Unchanged,
+    /// Another space already answers to that name, in the document or in the labels.
+    Taken(String),
+    /// Nothing carries the old name, so there is no space to rename.
+    Missing(String),
+}
+
+impl RenameError {
+    /// What to print: one line, naming the space it is about.
+    pub fn message(&self) -> String {
+        match self {
+            Self::Empty => "the new space name is empty".to_string(),
+            Self::Unchanged => "the new space name is the one it already has".to_string(),
+            Self::Taken(name) => format!("another space is already named `{name}`"),
+            Self::Missing(name) => format!("no space named `{name}`"),
+        }
+    }
+}
+
+/// Whether renaming `rename.from` to `rename.to` is allowed right now.
+///
+/// It takes the terminals **before** their labels are rewritten: the collision it
+/// looks for is the other space that already carries the new name, and after the
+/// rewrite every moved terminal carries it too.
+pub fn rename_conflict(
+    current: &Value,
+    terminals: &[Terminal],
+    rename: &Rename,
+) -> Option<RenameError> {
+    let from = rename.from.trim();
+    let to = rename.to.trim();
+    if to.is_empty() {
+        return Some(RenameError::Empty);
+    }
+    if to == from {
+        return Some(RenameError::Unchanged);
+    }
+    if doc_has_name(current, to)
+        || terminals
+            .iter()
+            .any(|term| space_name(term).as_deref() == Some(to))
+    {
+        return Some(RenameError::Taken(to.to_string()));
+    }
+    if !terminals
+        .iter()
+        .any(|term| space_name(term).as_deref() == Some(from))
+    {
+        return Some(RenameError::Missing(from.to_string()));
+    }
+    None
+}
+
+/// Whether the document already holds a space by that name.
+fn doc_has_name(doc: &Value, name: &str) -> bool {
+    doc.get("spaces")
+        .and_then(Value::as_array)
+        .map(|spaces| {
+            spaces
+                .iter()
+                .any(|space| space.get("name").and_then(Value::as_str) == Some(name))
+        })
+        .unwrap_or(false)
+}
+
 /// A 32-hex id, the shape the app writes. Derived from the clock plus a counter so
 /// two ids created in the same instant still differ.
 fn new_id() -> String {
@@ -126,7 +211,31 @@ fn space_name(term: &Terminal) -> Option<String> {
 /// `current` is the document as the core has it right now; the result is the same
 /// document with this client's tabs folded in. Terminals outside a space are left
 /// out, because the app has nowhere to show them.
-pub fn merge(current: &Value, terminals: &[Terminal]) -> Value {
+///
+/// `rename` is the space edit in flight, if any: the entry `from` follows its
+/// terminals to `to` keeping everything else it had. A target the document already
+/// names is refused with the document untouched, because folding the two would lose
+/// the id and the folder of both.
+///
+/// This checks the document, not the labels: by the time it runs every terminal being
+/// moved already carries `to`, so a label that looks taken is the rename itself. The
+/// labels half of the rule belongs to [`rename_conflict`], which runs before the
+/// rewrite, and a collision found only now is the caller's to undo.
+pub fn merge(
+    current: &Value,
+    terminals: &[Terminal],
+    rename: Option<&Rename>,
+) -> (Value, Option<RenameError>) {
+    let rename = rename.filter(|rename| rename.from.trim() != rename.to.trim());
+    if let Some(rename) = rename {
+        if doc_has_name(current, rename.to.trim()) {
+            return (
+                current.clone(),
+                Some(RenameError::Taken(rename.to.trim().to_string())),
+            );
+        }
+    }
+
     let mut by_space: HashMap<String, Vec<&Terminal>> = HashMap::new();
     for term in terminals {
         if let Some(space) = space_name(term) {
@@ -147,7 +256,14 @@ pub fn merge(current: &Value, terminals: &[Terminal]) -> Value {
         .unwrap_or_default()
     {
         let name = old.get("name").and_then(Value::as_str).unwrap_or("");
-        let Some(terms) = by_space.remove(name) else {
+        // The name this entry answers to now: after a rename the terminals already
+        // carry the new one, and this entry has to follow them instead of being
+        // dropped as "gone" and rebuilt with a fresh id and a cwd for a folder.
+        let space_name_now = match rename {
+            Some(rename) if rename.from.trim() == name => rename.to.trim(),
+            _ => name,
+        };
+        let Some(terms) = by_space.remove(space_name_now) else {
             // No terminal left in it: the space is gone, not empty.
             continue;
         };
@@ -224,10 +340,13 @@ pub fn merge(current: &Value, terminals: &[Terminal]) -> Value {
             if represented.contains(&term.address) {
                 continue;
             }
-            tabs.push(new_tab(&tab_name(term), &[term.address.clone()]));
+            tabs.push(new_tab(&tab_name(term), std::slice::from_ref(&term.address)));
         }
 
         let mut space = old.clone();
+        if space_name_now != name {
+            space["name"] = Value::String(space_name_now.to_string());
+        }
         space["tabs"] = Value::Array(tabs);
         spaces.push(space);
     }
@@ -239,7 +358,7 @@ pub fn merge(current: &Value, terminals: &[Terminal]) -> Value {
         let terms = by_space.remove(&name).unwrap_or_default();
         let tabs: Vec<Value> = terms
             .iter()
-            .map(|term| new_tab(&tab_name(term), &[term.address.clone()]))
+            .map(|term| new_tab(&tab_name(term), std::slice::from_ref(&term.address)))
             .collect();
         let folder = terms
             .first()
@@ -257,7 +376,7 @@ pub fn merge(current: &Value, terminals: &[Terminal]) -> Value {
         doc = json!({});
     }
     doc["spaces"] = Value::Array(spaces);
-    doc
+    (doc, None)
 }
 
 fn tab_name_of(tab: &Value) -> String {

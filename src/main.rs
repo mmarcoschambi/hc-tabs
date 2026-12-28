@@ -4,7 +4,7 @@ use hc_tabs::log_debug;
 use hc_tabs::sgr_mouse as sgr_mouse_bytes;
 use hc_tabs::sgr_wheel;
 use hc_tabs::x10_wheel;
-use hc_tabs::{approve, attach, clipboard, close, keymap, newterm, notify, panes, protocol, render, restore, session_lock, sidebar, spaces_doc, tabstrip, transport, vt};
+use hc_tabs::{app, approve, attach, cli, clipboard, close, cursor, events, hostcaps, hostwin, keymap, mouse, new_cmd, newterm, notify, pacing, panes, paste, protocol, quickterm, render, rename, restore, session_lock, sidebar, space_cmd, spaces_doc, tabstrip, transport, vt};
 
 use std::collections::{HashMap, HashSet};
 use std::io::{stdout, BufWriter, Write};
@@ -23,16 +23,17 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use crossterm::cursor::{Hide, Show};
+use crossterm::style::Print;
 
 use keymap::{Action, KeymapState};
 use notify::NotificationManager;
-use panes::{PanePool, SwitchPlan};
+use panes::{PanePool, PaneState, SwitchPlan};
 use protocol::frame::{
-    Frame, KIND_AUTOMATIC_INPUT, KIND_CLOSE, KIND_DATA, KIND_FOCUS,
+    Frame, KIND_CLOSE, KIND_DATA, KIND_FOCUS,
 };
 use protocol::rpc::{perform_handshake, send_framed_rpc, send_subscribe};
 use protocol::types::{
-    AttachParams, AttachResult, EventNotification, JsonRpcResponse, SubscribeResult, Terminal,
+    AttachParams, EventNotification, JsonRpcResponse, SubscribeResult, Terminal,
 };
 use render::{Renderer, TabBarPosition, TabItem};
 use sidebar::{FocusTarget, Sidebar, SidebarAction};
@@ -46,6 +47,9 @@ enum AppEvent {
     InputEvent(CrosstermEvent),
     VtEvent(VtEvent),
     PipeError(String),
+    /// The answer to the startup DECRQM probe: `true` when the host implements
+    /// synchronized output. Sent at most once and only when the host answered.
+    HostCaps(bool),
 }
 
 struct RawModeGuard;
@@ -61,6 +65,12 @@ impl RawModeGuard {
             EnableBracketedPaste,
             Hide
         )?;
+        // One cursor for every pane: a program's DECSCUSR stops inside its pane, so
+        // the shape on the real console is this client's to choose, and choosing it
+        // once is what makes every surface agree.
+        if let Some(shape) = cursor::shape_from(std::env::var(cursor::SHAPE_ENV).ok().as_deref()) {
+            let _ = crossterm::execute!(stdout(), Print(shape));
+        }
         // Best-effort progressive keyboard enhancement (only available on terminals supporting Kitty protocol)
         let _ = crossterm::execute!(
             stdout(),
@@ -81,6 +91,8 @@ impl Drop for RawModeGuard {
             Show,
             LeaveAlternateScreen
         );
+        // The console outlives this window: hand its own shape back.
+        let _ = crossterm::execute!(stdout(), Print(cursor::RESET_SHAPE));
         let _ = disable_raw_mode();
     }
 }
@@ -97,21 +109,6 @@ fn scan_sync_output(payload: &[u8]) -> Option<bool> {
     state
 }
 
-fn prepare_paste_payload(text: &str, bracketed: bool) -> Vec<u8> {
-    let mut payload = Vec::new();
-    if bracketed {
-        payload.extend_from_slice(b"\x1b[200~");
-        // xterm bracketed paste specification:
-        // Inside bracketed paste, line breaks MUST be \n (LF), NOT \r (CR / Enter)!
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        payload.extend_from_slice(normalized.as_bytes());
-        payload.extend_from_slice(b"\x1b[201~");
-    } else {
-        let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
-        payload.extend_from_slice(normalized.as_bytes());
-    }
-    payload
-}
 
 struct WheelArgs {
     up: bool,
@@ -174,6 +171,7 @@ fn wheel(vt: &mut VtEmulator, writer: &mut PipeWriter, channel: Option<u32>, arg
 /// Debug aid: `HC_TABS_DUMP=<path>` writes the last frame twice, once as the
 /// exact bytes sent to the terminal and once as the grid it was built from.
 /// Diffing them shows which cell the renderer placed at the wrong position.
+#[allow(clippy::too_many_arguments)]
 fn dump_frame(
     path: &str,
     template: &Renderer,
@@ -183,13 +181,14 @@ fn dump_frame(
     cols: u16,
     rows: u16,
     is_prefix: bool,
-    rename: Option<render::TabRenameView<'_>>,
+    editor: Option<render::EditorView<'_>>,
 ) {
     // Render into memory with the same inputs the live frame used.
     let mut renderer = Renderer::new(template.position);
+    renderer.pane_bg = template.pane_bg;
     let mut bytes: Vec<u8> = Vec::new();
     if renderer
-        .render_frame(&mut bytes, vt, tabs, Some(sidebar), cols, rows, is_prefix, rename)
+        .render_frame(&mut bytes, vt, tabs, Some(sidebar), cols, rows, is_prefix, editor)
         .is_err()
     {
         return;
@@ -216,8 +215,15 @@ fn dump_frame(
 
 /// Draws a readable notice in place of a pane that cannot be attached, such as a
 /// terminal whose process already finished.
-fn show_unattachable(vt: &mut VtEmulator, terminal: Option<&protocol::types::Terminal>, message: &str) {
-    vt.reset_state();
+///
+/// Retiring the pane is part of showing the notice, not a separate step: it drops
+/// the history the dead program left behind. A `Term` keeps 2.83 KB per scrollback
+/// line at 118 columns, and that history is unreachable once the program that
+/// could scroll it is gone, so a finished tab used to sit on megabytes for a pool
+/// slot. Every path that paints this notice also makes the pane unattachable,
+/// which is why the two belong together.
+fn show_unattachable(pane: &mut PaneState, terminal: Option<&protocol::types::Terminal>, message: &str) {
+    pane.retire();
 
     let mut text = String::new();
     text.push_str("hc-tabs: this terminal cannot be attached\n\n");
@@ -243,8 +249,8 @@ fn show_unattachable(vt: &mut VtEmulator, terminal: Option<&protocol::types::Ter
 
     // Feed it as terminal output so the normal renderer draws it.
     for line in text.split('\n') {
-        vt.advance(line.as_bytes());
-        vt.advance(b"\r\n");
+        pane.vt.advance(line.as_bytes());
+        pane.vt.advance(b"\r\n");
     }
 }
 
@@ -254,7 +260,8 @@ fn show_unattachable(vt: &mut VtEmulator, terminal: Option<&protocol::types::Ter
 /// labels are the only thing that survives (see `restore::label_update`).
 fn capture_restore_labels(writer: &mut PipeWriter, terminals: &[Terminal], req_counter: &mut u64) {
     for term in terminals {
-        let Some((address, labels)) = restore::label_update(term) else {
+        let claimed = restore::sessions_claimed_by_others(terminals, &term.address);
+        let Some((address, labels)) = restore::label_update(term, &claimed) else {
             continue;
         };
         *req_counter += 1;
@@ -272,6 +279,12 @@ fn capture_restore_labels(writer: &mut PipeWriter, terminals: &[Terminal], req_c
 /// stops expecting one.
 const NEW_TAB_SELECT_WINDOW: Duration = Duration::from_secs(5);
 
+/// How long the tab bar keeps saying that a tab could not be created.
+///
+/// Long enough to read after the keystroke that caused it, short enough that the
+/// bar goes back to its tabs and its buttons.
+const BAR_NOTICE_FOR: Duration = Duration::from_secs(6);
+
 /// Ask the core for a pane's stream.
 ///
 /// The history asked for is what the local emulator keeps, so a switch back to
@@ -285,7 +298,7 @@ fn do_attach(writer: &mut PipeWriter, term_addr: &str, req_id: u64, w: u16, h: u
         terminal: term_addr.to_string(),
         cols: w,
         rows: h,
-        history: vt::SCROLLBACK_LINES,
+        history: vt::scrollback_lines(),
     };
     let _ = send_framed_rpc(writer, req_id, "terminal.attach", params);
 }
@@ -302,6 +315,9 @@ fn active_channel(pool: &PanePool, terminals: &[Terminal], active_tab_idx: usize
 
 /// Resize the pane in front, and only that one.
 ///
+/// Per pane: the size this client imposed and the size the core last reported.
+type PaneSizes = HashMap<String, ((u16, u16), (u16, u16))>;
+
 /// Background panes take the new geometry when they are switched to, which is
 /// exactly when it matters: a resize frame to a pane nobody is looking at only
 /// makes its program reflow.
@@ -310,7 +326,7 @@ fn resize_active_pane(
     terminals: &[Terminal],
     active_tab_idx: usize,
     writer: &mut PipeWriter,
-    pane_sizes: &mut HashMap<String, ((u16, u16), (u16, u16))>,
+    pane_sizes: &mut PaneSizes,
     t_cols: u16,
     term_rows: u16,
 ) {
@@ -349,7 +365,10 @@ fn viewport_vt<'a>(
 struct TabSwitch<'a> {
     pool: &'a mut PanePool,
     terminals: &'a [Terminal],
-    pane_sizes: &'a mut HashMap<String, ((u16, u16), (u16, u16))>,
+    pane_sizes: &'a mut PaneSizes,
+    /// The attaches this client is waiting for, so an answer can be traced back
+    /// to the pane that asked for it.
+    pending_attaches: &'a mut attach::PendingAttaches,
     vt_tx: &'a Sender<VtEvent>,
     writer: &'a mut PipeWriter,
     req_counter: &'a mut u64,
@@ -390,6 +409,14 @@ fn activate_tab(switch: TabSwitch<'_>, from: Option<&str>, to: usize) {
             log_debug!("switch: {} is live on channel {channel}", term.address);
         }
         SwitchPlan::Attach => {
+            // A retired pane is re-attached like any other tab, and that is the only
+            // way back: the core restarts a kept terminal at the same address after a
+            // loss, so a pane whose program exited may be alive again by the time the
+            // user switches to it. Skipping the attach here latched the notice
+            // forever — nothing else proves liveness, and the cached `finished` state
+            // stays wrong. A dead terminal answers the attach with the error whose
+            // notice this pane is already showing, so the cost of trying is one RPC.
+            //
             // Lazy attach: a tab the user never opened costs nothing until now.
             // The pool frees a slot first, so it never grows past its cap.
             if !switch.pool.contains(&address) {
@@ -411,6 +438,11 @@ fn activate_tab(switch: TabSwitch<'_>, from: Option<&str>, to: usize) {
                 .insert(&address, switch.t_cols, switch.term_rows, switch.vt_tx);
             pane.begin_attach();
             *switch.req_counter += 1;
+            // The answer carries only the request id, so the pane it belongs to
+            // lives here until the core answers it.
+            switch
+                .pending_attaches
+                .insert(*switch.req_counter, &term.address);
             do_attach(
                 switch.writer,
                 &term.address,
@@ -422,20 +454,120 @@ fn activate_tab(switch: TabSwitch<'_>, from: Option<&str>, to: usize) {
     }
 }
 
-/// Start a terminal in `space`, in `cwd` when the caller knows one.
+/// Ask the core for every terminal's name.
+///
+/// A name is unique across the whole core, while this window only subscribes to one
+/// space: the editors ask before they open, so a name another space holds is neither
+/// offered as free nor sent to a `terminal.run` that would refuse it and lose the tab.
+fn ask_core_names(writer: &mut PipeWriter, req_counter: &mut u64, pending: &mut Option<u64>) {
+    *req_counter += 1;
+    *pending = Some(*req_counter);
+    // `terminal.list` already spans every space of the core; the one thing left out
+    // is `all`, and it would add the finished terminals — the ones whose names are
+    // free again, so asking for them only to filter them out was a wasted row each.
+    let _ = send_framed_rpc(writer, *req_counter, "terminal.list", serde_json::json!({}));
+}
+
+/// The name -> address map of a `terminal.list` answer.
+///
+/// A finished terminal holds no name, so it is not in the map: the core keeps names
+/// unique among the live terminals only, and a restarted worker takes its name back.
+fn core_name_map(terminals: &[Terminal]) -> HashMap<String, String> {
+    terminals
+        .iter()
+        .filter(|term| term.state != "finished")
+        .filter_map(|term| {
+            term.name
+                .clone()
+                .filter(|name| !name.is_empty())
+                .map(|name| (name, term.address.clone()))
+        })
+        .collect()
+}
+
+/// Keep the cached map true when a terminal appears.
+///
+/// The map is read by the card that decides `(taken)`. Left alone it answered from
+/// the moment it was asked, so a name taken since then read as free: the card
+/// offered it and the core refused the run.
+fn core_names_add(names: &mut Option<HashMap<String, String>>, term: &Terminal) {
+    let live = core_name_map(std::slice::from_ref(term));
+    if let Some(names) = names.as_mut() {
+        names.extend(live);
+    }
+}
+
+/// Free whatever the cached map held for an address: the terminal ended or left.
+fn core_names_forget(names: &mut Option<HashMap<String, String>>, address: &str) {
+    if let Some(names) = names.as_mut() {
+        names.retain(|_, holder| holder != address);
+    }
+}
+
+/// Start a terminal in `space`, in `cwd` when the caller knows one, named `name`
+/// when the user asked for one.
+///
+/// The request id is remembered in `pending_runs`: a `terminal.run` the core refuses
+/// answers with an error on that id, and that answer is the only thing that says why
+/// the tab the user asked for never appeared.
 fn spawn_new_terminal(
     writer: &mut PipeWriter,
     req_counter: &mut u64,
     space: Option<&str>,
     cwd: Option<&str>,
-) {
+    name: Option<&str>,
+    pending_runs: &mut HashMap<u64, Option<String>>,
+) -> std::io::Result<()> {
     *req_counter += 1;
-    let _ = send_framed_rpc(
-        writer,
-        *req_counter,
-        "terminal.run",
-        newterm::run_params(space, cwd),
-    );
+    let id = *req_counter;
+    let params = newterm::run_params(space, cwd, name);
+    let sent = send_framed_rpc(writer, id, "terminal.run", params);
+    // Only a request that left is waiting for an answer.
+    if sent.is_ok() {
+        pending_runs.insert(id, name.map(str::to_string));
+    }
+    sent
+}
+
+/// Say that a tab could not even be asked for, in both places that say anything.
+///
+/// A failing write to the core's pipe means this client's half of the connection is
+/// gone: the keystroke that asked for the tab would otherwise produce nothing at
+/// all, with no line anywhere saying so. The sidebar carries the line while it is
+/// open and the tab bar while it is not.
+fn report_send_failure(
+    sidebar: &mut Sidebar,
+    notice: &mut Option<(String, Instant)>,
+    err: &std::io::Error,
+) {
+    let said = format!("could not ask the core for a new tab: {err}");
+    log_debug!("{said}");
+    sidebar.status_msg = Some(said.clone());
+    *notice = Some((said, Instant::now()));
+}
+
+/// Open a terminal window that is not a tab, and say when none opened.
+///
+/// Nothing about this window reaches the core: no terminal, no name, no `keep`.
+/// It is the answer to "I need a shell for one command", which is why a failure
+/// to open one is said on the bar exactly like a refused tab — a keystroke that
+/// produced no window has to leave a mark.
+fn open_quick_window(
+    sidebar: &mut Sidebar,
+    notice: &mut Option<(String, Instant)>,
+    cwd: Option<&str>,
+) {
+    match quickterm::spawn(cwd) {
+        Ok(said) => {
+            log_debug!("{said}");
+            sidebar.status_msg = Some(said);
+        }
+        Err(said) => {
+            log_debug!("{said}");
+            sidebar.status_msg = Some(said.clone());
+            *notice = Some((said, Instant::now()));
+        }
+    }
 }
 
 /// Press Enter in a tab that is waiting for an answer, without switching to it.
@@ -466,6 +598,7 @@ fn answer_blocked_terminal(
 /// still carries the directory of the last subscribe or attach. The request id is
 /// remembered so its answer is recognized on channel 0, where every RPC result
 /// arrives.
+#[allow(clippy::too_many_arguments)]
 fn request_new_terminal(
     writer: &mut PipeWriter,
     terminals: &[Terminal],
@@ -473,26 +606,34 @@ fn request_new_terminal(
     space: Option<&str>,
     sidebar_root: &std::path::Path,
     req_counter: &mut u64,
-    pending: &mut HashSet<u64>,
+    pending: &mut HashMap<u64, Option<String>>,
+    name: Option<&str>,
     select_created_until: &mut Option<Instant>,
-) {
+    pending_runs: &mut HashMap<u64, Option<String>>,
+) -> std::io::Result<()> {
     match terminals.get(active_tab_idx) {
         Some(active) => {
             *req_counter += 1;
-            pending.insert(*req_counter);
-            let _ = send_framed_rpc(
+            let id = *req_counter;
+            // The name waits with the request: the tab is started when the answer
+            // about the directory arrives, not before.
+            let sent = send_framed_rpc(
                 writer,
-                *req_counter,
+                id,
                 "terminal.get",
                 serde_json::json!({ "terminal": active.address }),
             );
+            if sent.is_ok() {
+                pending.insert(id, name.map(str::to_string));
+            }
+            sent
         }
         // No tab to ask: the sidebar root is the best guess left.
         None => {
             let cwd = newterm::preferred_cwd(None, None, Some(sidebar_root))
                 .or_else(process_cwd);
             *select_created_until = Some(Instant::now() + NEW_TAB_SELECT_WINDOW);
-            spawn_new_terminal(writer, req_counter, space, cwd.as_deref());
+            spawn_new_terminal(writer, req_counter, space, cwd.as_deref(), name, pending_runs)
         }
     }
 }
@@ -587,85 +728,29 @@ fn drain_pending_removals(
     }
 }
 
-/// The inline rename in progress: which tab, and what has been typed so far.
-struct TabRenameState {
-    address: String,
-    buffer: String,
-}
-
-/// A tab being dragged across the tab bar.
-struct TabDragState {
-    current_idx: usize,
-    start_col: u16,
-    moved: bool,
-}
-
-/// Open the rename editor for one tab, starting from its current custom name.
-fn begin_rename(terminals: &[Terminal], idx: usize) -> Option<TabRenameState> {
-    let term = terminals.get(idx)?;
-    let buffer = match term.labels.get(tabstrip::NAME_LABEL) {
-        Some(name) if !name.is_empty() => name.clone(),
-        _ => String::new(),
-    };
-    Some(TabRenameState {
-        address: term.address.clone(),
-        buffer,
-    })
-}
-
-/// One keystroke inside the rename editor. Returns true when the strip has to be
-/// repainted. While the editor is open nothing typed may reach the pane.
-fn handle_rename_key(
-    rename: &mut Option<TabRenameState>,
-    key: KeyEvent,
-    writer: &mut PipeWriter,
-    req_counter: &mut u64,
-    terminals: &mut [Terminal],
-) -> bool {
-    if !keymap::is_key_press(&key) {
-        return false;
-    }
-    let Some(state) = rename.as_mut() else {
-        return false;
-    };
-
-    match key.code {
-        KeyCode::Enter => {
-            let value = state.buffer.trim().to_string();
-            // An empty value removes the label (`key=` in `terminal.label`), so
-            // the tab goes back to its own title instead of showing nothing.
-            let labels = tabstrip::single_label(tabstrip::NAME_LABEL, &value);
-            *req_counter += 1;
-            let _ = send_framed_rpc(
-                writer,
-                *req_counter,
-                "terminal.label",
-                serde_json::json!({ "terminal": state.address, "labels": labels }),
-            );
-            if let Some(term) = terminals.iter_mut().find(|t| t.address == state.address) {
-                tabstrip::apply_labels(term, &labels);
-            }
-            *rename = None;
-        }
-        KeyCode::Esc => *rename = None,
-        KeyCode::Backspace => {
-            state.buffer.pop();
-        }
-        KeyCode::Char(c)
-            if !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-        {
-            state.buffer.push(c);
-        }
-        _ => {}
-    }
-
-    true
-}
-
 /// Writes `herdr.order` for every tab that moved, so the order survives a
 /// restart: the core has no reorder RPC, only labels.
+/// End a drag in flight, writing the order it already showed.
+///
+/// An open editor owns the bar, so the release that normally persists the order
+/// can never arrive. The reorder was applied and painted when the pointer crossed
+/// the next card, so dropping the state here would lose what the user saw on the
+/// next start. Returns whether anything was written.
+fn end_drag(
+    drag: &mut Option<rename::DragState>,
+    terminals: &mut [Terminal],
+    writer: &mut PipeWriter,
+    req_counter: &mut u64,
+) -> bool {
+    match drag.take() {
+        Some(state) if state.moved => {
+            persist_tab_order(terminals, writer, req_counter);
+            true
+        }
+        _ => false,
+    }
+}
+
 fn persist_tab_order(terminals: &mut [Terminal], writer: &mut PipeWriter, req_counter: &mut u64) {
     for (address, position) in tabstrip::order_writes(terminals) {
         let labels = tabstrip::single_label(tabstrip::ORDER_LABEL, &position);
@@ -714,19 +799,18 @@ fn do_paste(
         if let Some(ch) = channel {
             let is_multiline = text.contains('\n') || text.contains('\r');
             let mode = vt.term.mode();
-            let mode_bracketed = mode.contains(alacritty_terminal::term::TermMode::BRACKETED_PASTE);
-            let bracketed = mode_bracketed || is_multiline;
+            let bracketed = mode.contains(alacritty_terminal::term::TermMode::BRACKETED_PASTE);
             log_debug!(
                 "paste ch={} bytes={} multiline={} mode_bracketed={} mode_mouse={} mode_alt={} => bracketed={}",
                 ch,
                 text.len(),
                 is_multiline,
-                mode_bracketed,
+                bracketed,
                 mode.intersects(alacritty_terminal::term::TermMode::MOUSE_MODE),
                 mode.contains(alacritty_terminal::term::TermMode::ALT_SCREEN),
                 bracketed
             );
-            let payload = prepare_paste_payload(text, bracketed);
+            let payload = paste::payload(text, bracketed);
             let frame = Frame::data(ch, payload);
             let _ = writer.write_frame(&frame);
         }
@@ -834,84 +918,80 @@ fn bench_dump(path: &str, samples: &BenchSamples) {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args().skip(1);
-    let mut session = None;
-    let mut space: Option<String> = None;
-    let mut socket = None;
-    let mut enable_notify = true;
-    // `--notify` is explicit: it overrides the "another window owns the alerts"
-    // rule below, for someone who wants both windows to announce.
-    let mut notify_forced = false;
-    let mut enable_bell = true;
-    // A sound rings even when the tab that finished is the one being watched.
-    let mut sound = notify::SoundMode::System;
-    let mut enable_sidebar = false;
-    // Restoring is the default: the picker and the taskbar shortcut launch this
-    // with nothing but `--space`, and a space that comes back without its agents
-    // is exactly what this app exists to avoid. `--no-restore` opens the space
-    // as it is.
-    let mut restore_on_start = true;
-    let mut tab_position = TabBarPosition::Top;
-
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--session" => {
-                let s = args.next();
-                if space.is_none() {
-                    space = s.clone();
-                }
-                session = s;
-            }
-            "--space" => space = args.next(),
-            "--socket" => socket = args.next(),
-            "--notify" => {
-                enable_notify = true;
-                notify_forced = true;
-            }
-            "--no-notify" => enable_notify = false,
-            "--no-bell" => enable_bell = false,
-            "--no-sound" => sound = notify::SoundMode::Off,
-            "--notify-sound" => {
-                let value = args.next().unwrap_or_default();
-                sound = if value.eq_ignore_ascii_case("off") {
-                    notify::SoundMode::Off
-                } else if value.eq_ignore_ascii_case("system") || value.is_empty() {
-                    notify::SoundMode::System
-                } else {
-                    notify::SoundMode::File(std::path::PathBuf::from(value))
-                };
-            }
-            "--sidebar" => enable_sidebar = true,
-            "--restore" => restore_on_start = true,
-            "--no-restore" => restore_on_start = false,
-            "--bottom" => tab_position = TabBarPosition::Bottom,
-            "-h" | "--help" => {
-                println!("Usage: hc-tabs [--space <name>] [--session <name>] [--socket <path>] [--sidebar] [--notify] [--no-bell] [--bottom] [--restore | --no-restore]");
-                println!("Restoring is on by default: the agents a space had before the core restarted are started again.");
-                println!("--no-restore opens the space without starting anything.");
-                println!("Tabs: Ctrl+A n (or c) opens one in the active tab's directory and switches to it,");
-                println!("Ctrl+A x closes, Ctrl+A p / Left / Ctrl+Shift+Tab go back,");
-                println!("Right or Ctrl+Tab go forward, and Shift+Tab is left to the program in the pane.");
-                println!("Ctrl+A , (or r) renames, and dragging a tab in the bar reorders it.");
-                println!("Sounds: --notify-sound <system|file.wav> (default system), --no-sound to silence;");
-                println!("the sound plays even when the finished tab is the one in front.");
-                println!("A second window of the same space opens without notifications or sound");
-                println!("(only one client announces; --notify forces it in that window too).");
-                println!("Mouse: the wheel and clicks go to panes that report the mouse; hold Shift to select text instead.");
-                println!("Prompt: Ctrl+A y answers yes to an agent waiting on a dialog, Ctrl+A Y answers no;");
-                println!("both only act while that tab reports blocked.");
-                println!("Tab bar: double click or right click a tab to rename it, drag it to move it.");
-                return Ok(());
-            }
-            _ => {}
+    let cli::Args {
+        session,
+        space,
+        socket,
+        notify: mut enable_notify,
+        notify_forced,
+        bell: mut enable_bell,
+        sound,
+        sidebar: enable_sidebar,
+        restore: restore_on_start,
+        tab_position,
+        command,
+        new_tab,
+    } = match cli::parse(std::env::args().skip(1)) {
+        cli::Parsed::Args(args) => args,
+        cli::Parsed::Help => {
+            println!("{}", cli::USAGE);
+            println!("{}", cli::HELP);
+            return Ok(());
         }
-    }
+        cli::Parsed::Version => {
+            println!("hc-tabs {}", cli::VERSION);
+            return Ok(());
+        }
+        cli::Parsed::Invalid(message) => {
+            eprintln!("{message}");
+            eprintln!("{}", cli::USAGE);
+            return Err(message.into());
+        }
+    };
 
     let pipe_path = resolve_pipe_path(session.as_deref(), socket.as_deref());
+
+    // `space rename | rm` edits a space and `ls` lists one, and both leave: they
+    // need the core, never the window, because the picker asks for them while this
+    // client is closed.
+    if let Some(command) = command {
+        return match space_cmd::run(&command, &pipe_path) {
+            Ok(done) => {
+                // A space with no tabs lists nothing at all, not an empty line.
+                if let Some(done) = done {
+                    println!("{done}");
+                }
+                Ok(())
+            }
+            Err(err) => {
+                eprintln!("{}", err.message());
+                std::process::exit(err.exit_code());
+            }
+        };
+    }
+
+    // `new --name <slug>` also creates a tab and leaves: the core keeps the name
+    // and the strip reads the label, so the tab is addressable from both sides.
+    if let Some(tab) = new_tab {
+        return match new_cmd::run(&tab, &pipe_path) {
+            Ok(done) => {
+                println!("{done}");
+                Ok(())
+            }
+            Err(err) => {
+                eprintln!("{}", err.message());
+                std::process::exit(err.exit_code());
+            }
+        };
+    }
+
     let (mut reader, mut writer) = connect(&pipe_path, true)?;
 
     let hello = perform_handshake(&mut reader, &mut writer)?;
     let core_supports_automatic_input = hello.features.iter().any(|f| f == "automatic_input");
+
+    // From here on the loop reads the flags and the handshake answer from one place.
+    let app = app::App::new(tab_position, space, core_supports_automatic_input);
 
     // Channels
     let (event_tx, event_rx): (Sender<AppEvent>, Receiver<AppEvent>) = mpsc::channel();
@@ -934,15 +1014,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     // Input thread
+    // The answer to the DECRQM probe comes back through this stream, so the probe
+    // lives here rather than in a reader of its own: a second reader would take the
+    // user's keystrokes, and a blocking read at startup would swallow them. The bytes
+    // of the answer are consumed here for the same reason -- forwarded, they reach the
+    // program in the pane as a literal `[?2026;2$y` on its command line.
     let tx_input = event_tx.clone();
-    thread::spawn(move || loop {
-        match event::read() {
-            Ok(ev) => {
-                if tx_input.send(AppEvent::InputEvent(ev)).is_err() {
-                    break;
+    thread::spawn(move || {
+        let mut probe = hostcaps::Probe::new();
+        while let Ok(ev) = event::read() {
+            let mut send_input = |event| tx_input.send(AppEvent::InputEvent(event)).is_ok();
+            match probe.feed(&ev) {
+                hostcaps::Outcome::Forward => {
+                    if !send_input(ev) {
+                        break;
+                    }
+                }
+                // What the probe was holding, in order, including the key that broke
+                // the sequence: a hold never costs the user a keystroke.
+                hostcaps::Outcome::Release(events) => {
+                    if !events.into_iter().all(&mut send_input) {
+                        break;
+                    }
+                }
+                hostcaps::Outcome::Consumed => {}
+                hostcaps::Outcome::Answer(supported) => {
+                    if tx_input.send(AppEvent::HostCaps(supported)).is_err() {
+                        break;
+                    }
                 }
             }
-            Err(_) => break,
         }
     });
 
@@ -959,9 +1060,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Enter raw mode
     let _guard = RawModeGuard::new()?;
 
+    // The shade the panes asked for, read once: the renderer paints it, and a classic
+    // console needs it as its own default background too — the band the window keeps
+    // under the last row is filled from there, not from any cell.
+    let pane_shade = render::pane_bg_from(std::env::var(render::PANE_BG_ENV).ok().as_deref());
+
+    // Classic-console cosmetics: the face, the shade, the scrollbar and the quick-edit
+    // bits. Only a host that draws its own window accepts them, and the face changes
+    // how many cells fit, so it lands before the size is read. Dropped before
+    // `_guard`, so the console mode is back before crossterm restores its own.
+    let _native = hostwin::apply(pane_shade);
+
     let (mut cols, mut rows) = crossterm::terminal::size().unwrap_or((80, 24));
+    // After the face and the size: `conhost` lays the window out when the font changes
+    // and brings its scrollbar back, so this is the first moment the strip stays gone.
+    hostwin::hide_scrollbar();
     let mut term_rows = rows.saturating_sub(1).max(1);
     log_debug!("Startup terminal size: cols={}, rows={}, term_rows={}", cols, rows, term_rows);
+
+    // Ask the host whether it implements synchronized output. The answer arrives as
+    // input, so the input thread already running takes it; a host that never answers
+    // leaves the renderer on its default.
+    let _ = hostcaps::Probe::ask(&mut stdout());
 
     let initial_cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let mut sidebar = Sidebar::new(initial_cwd);
@@ -991,7 +1111,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ever reads the pane of the tab in front, which is what removes the empty
     // grid and the half-drawn replay from a tab switch.
     let mut pool = PanePool::new();
-    let mut renderer = Renderer::new(tab_position);
+    let mut renderer = Renderer::new(app.tab_position);
+    // A named shade paints the cells the panes leave on the default background.
+    // Unset is the normal case: the terminal's own background is the user's, and a
+    // client that overrode it everywhere would fight every theme but this one.
+    renderer.pane_bg = pane_shade;
+    // A forced value wins over the host's answer for the whole session: the point of
+    // the variable is to compare the two behaviours in a host that supports the mode,
+    // and the answer would otherwise overwrite it on the first loop iteration.
+    let forced_sync = hostcaps::forced_sync_output(std::env::var(hostcaps::SYNC_ENV).ok().as_deref());
+    if let Some(forced) = forced_sync {
+        renderer.sync_output = forced;
+    }
     let dump_frame_path: Option<String> = std::env::var("HC_TABS_DUMP")
         .ok()
         .filter(|value| !value.is_empty());
@@ -1000,7 +1131,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the second one stays a viewer instead of doubling every toast and sound.
     let lock_dir = session_lock::lock_dir();
     let mut sound = sound;
-    match session_lock::claim(&lock_dir, space.as_deref()) {
+    match session_lock::claim(&lock_dir, app.space.as_deref()) {
         session_lock::Claim::Acquired => {}
         session_lock::Claim::HeldBy(owner) => {
             if notify_forced {
@@ -1033,7 +1164,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The core's metadata lags behind (it kept saying 200x120 for a pane this
     // client had already resized), so trusting it projected a redundant resize
     // on every tab switch and the child app reflowed its whole screen each time.
-    let mut pane_sizes: HashMap<String, ((u16, u16), (u16, u16))> = HashMap::new();
+    let mut pane_sizes: PaneSizes = HashMap::new();
+    // The `terminal.attach` requests in flight, by request id: every answer on
+    // channel 0 arrives without its method, and only the id says whether it was
+    // this client's attach or somebody else's document write.
+    let mut pending_attaches = attach::PendingAttaches::new();
     // Restoring is a one-shot: it runs when the space is first listed.
     let mut restore_done = false;
     let mut active_tab_idx: usize = 0;
@@ -1042,7 +1177,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut req_counter: u64 = 10;
     // `terminal.get` requests whose answer decides where the next tab starts.
-    let mut pending_new_term: HashSet<u64> = HashSet::new();
+    // The name each pending tab was asked for, keyed by its request id.
+    let mut pending_new_term: HashMap<u64, Option<String>> = HashMap::new();
+    // The `terminal.get` requests whose answer decides where a quick terminal
+    // window opens. A window is not a terminal, so it has no `terminal.run` entry
+    // to share: this is the whole bookkeeping it needs.
+    let mut quick_pending: HashSet<u64> = HashSet::new();
+    // The `terminal.run` requests in flight, by id, with the name each asked for.
+    // The core refusing one answers on that id; without this the refusal was a
+    // keystroke that did nothing.
+    let mut pending_runs: HashMap<u64, Option<String>> = HashMap::new();
+    // What the tab bar is saying, and since when: the same line the sidebar shows,
+    // for when the sidebar is closed. A keystroke that produced no tab has to leave a
+    // mark somewhere the user is already looking, and the mark ages out of
+    // `BAR_NOTICE_FOR` on its own — the idle wait is what wakes up for it.
+    let mut bar_notice: Option<(String, Instant)> = None;
     // Set when this client asked for a tab: the next `created` event it
     // recognizes is the one to switch to. A deadline keeps a failed run from
     // stealing the tab another client creates later.
@@ -1058,16 +1207,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Tabs whose program is being ended: the removal waits for the kill.
     let mut pending_removals = close::PendingRemovals::new();
     // Inline rename and drag-and-drop in the tab bar.
-    let mut tab_rename: Option<TabRenameState> = None;
-    let mut tab_drag: Option<TabDragState> = None;
+    let mut tab_rename: Option<rename::RenameState> = None;
+    // The name of a tab about to be created: the only moment a terminal can get one.
+    let mut tab_new: Option<rename::NewTabState> = None;
+    // Every live name of the core, name -> address, and the request still asked for
+    // it. The strip sees one space; a name does not belong to a space.
+    let mut core_names: Option<HashMap<String, String>> = None;
+    let mut core_names_pending: Option<u64> = None;
+    let mut tab_drag: Option<rename::DragState> = None;
     let mut last_tab_click: Option<(Instant, usize)> = None;
     // The 8 KB `BufWriter::new` default split every frame into several blocking
     // `WriteFile` calls to ConPTY, cutting the synchronized update
     // (`ESC [ ? 2026 h` .. `ESC [ ? 2026 l`) into chunks and stalling the loop on
-    // each one. 512 KB covers the worst case — a 150x40 viewport where every
-    // one of the 6000 cells carries its own flags and two 24-bit colours
-    // (~66 bytes each, ~400 KB) — so a frame leaves in a single write.
-    const STDOUT_BUFFER_BYTES: usize = 512 * 1024;
+    // each one. 64 KB is eight times the largest frame measured at 118x29 — a
+    // 35 %-truecolor frame of 43.6 KB — so every frame the renderer produces leaves
+    // in a single write. Only a pathological grid, one where all 3422 cells carry
+    // their own two 24-bit colours (~220 KB), would take a second call; that was
+    // the case the old 512 KB reserved for, and it is not a frame a real pane sends.
+    const STDOUT_BUFFER_BYTES: usize = 64 * 1024;
     // Bench only: when HC_TABS_BENCH points somewhere, keep the bytes of the frame
     // that was just sent so a real tab switch can be replayed offline.
     let tap_path: Option<String> = {
@@ -1140,10 +1297,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        // 2. Adaptive coalescing & frame pacing, read from the pane in front.
-        // - First paint (within 150 ms of attach before first render): 30 ms coalescing window
-        // - Alt Screen (OpenCode, agy, nvim): 4 ms coalescing window
-        // - Primary Screen (!ALT_SCREEN, pi, pwsh): 14 ms coalescing window
+        // 2. Coalescing & frame pacing, read from the pane in front.
+        // Two profiles only: a pane still loading its first frame, and a pane with
+        // content on screen. Both screens share the second one — the console host
+        // lost no deadline at 16 ms, so the primary screen was only ever paying for
+        // its own echo. The numbers and the measurements behind them live in
+        // `pacing`.
         let pane = pool.active(active_address.as_deref());
         let pane_painted = pane.map(|p| p.has_rendered_first_paint).unwrap_or(false);
         let pane_live = pane.map(|p| p.channel.is_some()).unwrap_or(false);
@@ -1151,24 +1310,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let pane_pty = pane.and_then(|p| p.last_pty_time);
         let pane_sync = pane.map(|p| p.sync_output_active).unwrap_or(false);
         let pane_sync_start = pane.and_then(|p| p.sync_output_start);
-        let pane_alt = pane
-            .map(|p| {
-                p.vt.term
-                    .mode()
-                    .contains(alacritty_terminal::term::TermMode::ALT_SCREEN)
-            })
-            .unwrap_or(false);
 
         let is_first_paint = !pane_painted
-            && pane_attach.map_or(false, |t| t.elapsed() < Duration::from_millis(150));
+            && pane_attach.is_some_and(|t| t.elapsed() < Duration::from_millis(150));
 
-        let (silence_timeout, max_burst_delay) = if is_first_paint {
-            (Duration::from_millis(30), Duration::from_millis(150))
-        } else if pane_alt {
-            (Duration::from_millis(4), Duration::from_millis(16))
-        } else {
-            (Duration::from_millis(14), Duration::from_millis(32))
-        };
+        let frame_pacing = pacing::for_pane(is_first_paint);
+        let silence_timeout = frame_pacing.silence;
+        let max_burst_delay = frame_pacing.burst;
 
         // True while a pane's first paint is still loading: no replay byte yet
         // (wait for it) or bytes still arriving (wait for the settle silence). The
@@ -1228,12 +1376,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .iter()
                     .position(|term| term.address == state.address)
             });
-            let rename_view = rename_idx.and_then(|tab_idx| {
-                tab_rename.as_ref().map(|state| render::TabRenameView {
-                    tab_idx,
+            let editor_view = if let Some(state) = tab_new.as_ref() {
+                // A new tab has no card yet: its name is drawn where it will appear.
+                Some(render::EditorView::Create {
                     buffer: state.buffer.as_str(),
+                    taken: tabstrip::name_is_taken(
+                        &terminals,
+                        core_names.as_ref(),
+                        None,
+                        &state.buffer,
+                    ),
                 })
-            });
+            } else {
+                rename_idx.and_then(|tab_idx| {
+                    tab_rename.as_ref().map(|state| {
+                        let except = terminals.get(tab_idx).map(|term| term.address.clone());
+                        render::EditorView::Rename(render::TabRenameView {
+                            tab_idx,
+                            buffer: state.buffer.as_str(),
+                            // The label `Enter` would send, so the card and the
+                            // commit cannot disagree about the same keystroke.
+                            taken: tabstrip::name_is_taken(
+                                &terminals,
+                                core_names.as_ref(),
+                                except.as_deref(),
+                                rename::label_to_commit(state),
+                            ),
+                        })
+                    })
+                })
+            };
 
             // The pane of the tab in front owns the viewport. A space with no tab
             // still draws one frame (the bar), over an empty emulator.
@@ -1245,6 +1417,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 term_rows,
                 &vt_tx,
             );
+            // What the bar has to say, while it is still saying it: the same line the
+            // sidebar shows, carried to the row the user is looking at. Leaving it out
+            // of the frame is what makes it age out, and the idle wait is what brings
+            // the frame that leaves it out.
+            renderer.set_notice(
+                bar_notice
+                    .as_ref()
+                    .filter(|(_, since)| since.elapsed() < BAR_NOTICE_FOR)
+                    .map(|(text, _)| text.as_str()),
+            );
             let frame_result = renderer.render_frame(
                 &mut stdout_lock,
                 vt,
@@ -1253,7 +1435,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cols,
                 rows,
                 keymap.is_prefix_active(),
-                rename_view,
+                editor_view,
             );
             if let Some(ref dump_path) = dump_frame_path {
                 dump_frame(
@@ -1265,7 +1447,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cols,
                     rows,
                     keymap.is_prefix_active(),
-                    rename_view,
+                    editor_view,
                 );
             }
             if let Err(e) = frame_result {
@@ -1308,7 +1490,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         end.duration_since(render_start).as_secs_f64() * 1000.0,
                     );
                     bench_parse_us = 0;
-                    if bench_samples.latency_ms.len() % 25 == 0 {
+                    if bench_samples.latency_ms.len().is_multiple_of(25) {
                         if let Some(ref path) = bench_path {
                             bench_dump(path, &bench_samples);
                         }
@@ -1350,10 +1532,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         } else {
-            // Idle: blocking wait
-            match event_rx.recv() {
-                Ok(ev) => Some(ev),
-                Err(_) => break 'main_loop,
+            // Idle: blocking wait — except while the bar is saying something, because
+            // the notice ages out on its own. An idle terminal produces no event for
+            // minutes, so without this wait the red line stayed painted on the row
+            // until something unrelated happened along.
+            //
+            // The instant is copied out first: the arm that clears the notice could not
+            // assign to it while the wait still borrowed it.
+            match bar_notice.as_ref().map(|(_, since)| *since) {
+                Some(since) => {
+                    // Whatever is left of the notice, counted from when it was set.
+                    let left = BAR_NOTICE_FOR.saturating_sub(since.elapsed());
+                    match event_rx.recv_timeout(left) {
+                        Ok(ev) => Some(ev),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            // Its time is up: drop the line and repaint the row without
+                            // it, the same way a `needs_render` event would.
+                            bar_notice = None;
+                            dirty = true;
+                            if dirty_start.is_none() {
+                                dirty_start = Some(Instant::now());
+                            }
+                            None
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break 'main_loop,
+                    }
+                }
+                None => match event_rx.recv() {
+                    Ok(ev) => Some(ev),
+                    Err(_) => break 'main_loop,
+                },
             }
         };
 
@@ -1371,11 +1579,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // (hundreds of times per second during a burst) and would put a
                 // blocking file write in front of the emulator.
                 if frame.channel == 0 && frame.kind == KIND_DATA {
+                    // One answer, one owner. The frame says only which request it
+                    // answers, so the id is matched once here and the request that
+                    // owns it settles the frame: a `doc.set` that lost a
+                    // version race is not news about any pane.
+                    let mut rpc_claimed = false;
                     // The app's document: read it, reconcile this client's tabs
                     // and write it back only when something differs.
                     if let Ok(res) = serde_json::from_slice::<JsonRpcResponse<serde_json::Value>>(&frame.payload) {
                         if let Some(id) = res.id {
                             if doc_list_pending == Some(id) {
+                                rpc_claimed = true;
                                 doc_list_pending = None;
                                 if let Ok(list) = serde_json::from_value::<TerminalListReply>(
                                     res.result.unwrap_or(serde_json::Value::Null),
@@ -1391,11 +1605,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     );
                                 }
                             } else if doc_get_pending == Some(id) {
+                                rpc_claimed = true;
                                 doc_get_pending = None;
                                 if let Some(result) = res.result {
                                     let version = result.get("version").and_then(|v| v.as_u64()).unwrap_or(0);
                                     let current = result.get("value").cloned().unwrap_or(serde_json::Value::Null);
-                                    let merged = spaces_doc::merge(&current, &doc_terminals);
+                                    // This window reconciles the document, it never
+                                    // edits a space: the rename intent is always absent
+                                    // here, so a refusal cannot come back.
+                                    let (merged, _) =
+                                        spaces_doc::merge(&current, &doc_terminals, None);
                                     if merged == current {
                                         log_debug!("spaces doc: already up to date");
                                     } else {
@@ -1414,6 +1633,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 }
                             } else if doc_set_pending == Some(id) {
+                                rpc_claimed = true;
                                 doc_set_pending = None;
                                 match res.error {
                                     None => {
@@ -1438,11 +1658,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         send_remove_terminal(&mut writer, &mut req_counter, &address);
                     }
 
+                    // The live answer about the active tab, for a window that is
+                    // not a tab: same directory, no core terminal behind it.
+                    if let Ok(res) = serde_json::from_slice::<JsonRpcResponse<Terminal>>(&frame.payload) {
+                        if let Some(id) = res.id {
+                            if !rpc_claimed && quick_pending.remove(&id) {
+                                rpc_claimed = true;
+                                let cwd = newterm::preferred_cwd(
+                                    res.result.as_ref(),
+                                    terminals.get(active_tab_idx),
+                                    Some(&sidebar.root_path),
+                                )
+                                .or_else(process_cwd);
+                                log_debug!("quick terminal cwd: {:?}", cwd);
+                                open_quick_window(&mut sidebar, &mut bar_notice, cwd.as_deref());
+                                needs_render = true;
+                            }
+                        }
+                    }
+
                     // The live answer about the active tab: start the new tab in
                     // the directory it reports right now.
                     if let Ok(res) = serde_json::from_slice::<JsonRpcResponse<Terminal>>(&frame.payload) {
                         if let Some(id) = res.id {
-                            if pending_new_term.remove(&id) {
+                            if !rpc_claimed && pending_new_term.contains_key(&id) {
+                                rpc_claimed = true;
+                                let name = pending_new_term.remove(&id).flatten();
                                 let cwd = newterm::preferred_cwd(
                                     res.result.as_ref(),
                                     terminals.get(active_tab_idx),
@@ -1451,22 +1692,95 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .or_else(process_cwd);
                                 log_debug!("new tab cwd: {:?}", cwd);
                                 select_created_until = Some(Instant::now() + NEW_TAB_SELECT_WINDOW);
-                                spawn_new_terminal(
+                                if let Err(err) = spawn_new_terminal(
                                     &mut writer,
                                     &mut req_counter,
-                                    space.as_deref(),
+                                    app.space.as_deref(),
                                     cwd.as_deref(),
-                                );
+                                    name.as_deref(),
+                                    &mut pending_runs,
+                                ) {
+                                    report_send_failure(&mut sidebar, &mut bar_notice, &err);
+                                    needs_render = true;
+                                }
+                            }
+                        }
+                    }
+
+                    // A `terminal.run` the core refused. The tab was never created,
+                    // and the core's message is the only thing that says why, so it
+                    // is reported instead of dropped: a name taken between the
+                    // answer the card drew and the `Enter` that committed it is a
+                    // race, not a keystroke that did nothing.
+                    if let Ok(res) = serde_json::from_slice::<JsonRpcResponse<serde_json::Value>>(&frame.payload) {
+                        if let Some(id) = res.id {
+                            // The answer is taken off the list either way: a run that
+                            // succeeded is as finished as one that did not, and an entry
+                            // left behind would be a name remembered for ever.
+                            if !rpc_claimed {
+                                if let Some(name) = pending_runs.remove(&id) {
+                                    rpc_claimed = true;
+                                    if let Some(err) = res.error.as_ref() {
+                                        let said = match name.as_deref() {
+                                            Some(name) => format!(
+                                                "the core refused a new tab named `{name}`: {}",
+                                                err.message
+                                            ),
+                                            None => format!(
+                                                "the core refused a new tab: {}",
+                                                err.message
+                                            ),
+                                        };
+                                        log_debug!("{said}");
+                                        sidebar.status_msg = Some(said.clone());
+                                        // The bar carries it too: the sidebar may be
+                                        // closed, and this is the only account of a
+                                        // keystroke that produced no tab.
+                                        bar_notice = Some((said, Instant::now()));
+                                        // What the card judged is out of date: a fresh
+                                        // answer is what makes `(taken)` say so.
+                                        ask_core_names(
+                                            &mut writer,
+                                            &mut req_counter,
+                                            &mut core_names_pending,
+                                        );
+                                        needs_render = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // The names the whole core holds, asked for when an editor
+                    // opened: the strip only shows one space.
+                    if let Ok(res) = serde_json::from_slice::<JsonRpcResponse<serde_json::Value>>(&frame.payload) {
+                        if let Some(id) = res.id {
+                            if !rpc_claimed && core_names_pending == Some(id) {
+                                rpc_claimed = true;
+                                core_names_pending = None;
+                                if let Ok(list) = serde_json::from_value::<TerminalListReply>(
+                                    res.result.unwrap_or(serde_json::Value::Null),
+                                ) {
+                                    core_names = Some(core_name_map(&list.terminals));
+                                    // The card's `(taken)` is what this answer decides.
+                                    needs_render = true;
+                                }
                             }
                         }
                     }
 
                     // Check SubscribeResult
                     if let Ok(res) = serde_json::from_slice::<JsonRpcResponse<SubscribeResult>>(&frame.payload) {
-                        if res.id == Some(sub_req_id) {
+                        if !rpc_claimed && res.id == Some(sub_req_id) {
+                            rpc_claimed = true;
                             if let Some(sub) = res.result {
                                 events_channel = sub.channel;
-                                terminals = if let Some(ref sp) = space {
+                                // Names are unique across the whole core, not per
+                                // space: a tab this window does not show can hold the
+                                // one a restore would give its own, and the refused run
+                                // would lose the tab.
+                                let live_names = newterm::taken_names(sub.terminals.iter());
+                                terminals = if let Some(ref sp) = app.space {
                                     sub.terminals
                                         .into_iter()
                                         .filter(|t| t.labels.get("herdr.space").map(|v| v == sp).unwrap_or(false))
@@ -1482,12 +1796,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     restore_done = true;
                                     // One resume per conversation: several tabs in the
                                     // same folder would all open the same `-c` session.
-                                    let plans: Vec<(String, restore::RestorePlan)> = restore::dedupe_resumes(
-                                        restore::candidates(&terminals)
+                                    let mut plans: Vec<(String, restore::RestorePlan)> = restore::dedupe_resumes(
+                                        restore::candidates_with(&terminals, &restore::defaults_from_config())
                                             .into_iter()
                                             .map(|(term, plan)| (term.address.clone(), plan))
                                             .collect(),
                                     );
+                                    // A tab rebuilt here is the last chance to give it the
+                                    // name its strip shows: the core has no rename.
+                                    restore::assign_names(&mut plans, &live_names);
                                     log_debug!("restore: {} candidate(s) in this space", plans.len());
                                     for (address, plan) in &plans {
                                         log_debug!("restore {address}: {}", plan.describe());
@@ -1533,102 +1850,129 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
 
                     // Check AttachResult
-                    if let Ok(res) = serde_json::from_slice::<JsonRpcResponse<AttachResult>>(&frame.payload) {
-                        if let Some(att) = res.result {
-                            let address = att.terminal.address.clone();
-                            log_debug!(
-                                "AttachResult OK: channel={}, addr={}",
-                                att.channel, address
-                            );
-                            // Refresh what the tab strip caches: the attach is the
-                            // only place the core's live facts reach this client,
-                            // and the next new tab reads them when the live lookup
-                            // cannot answer. The sidebar follows the real CWD.
-                            if let Some(term) = terminals
-                                .iter_mut()
-                                .find(|t| t.address == att.terminal.address)
-                            {
-                                if att.terminal.cwd.is_some() {
-                                    term.cwd = att.terminal.cwd.clone();
-                                }
-                                if att.terminal.foreground.is_some() {
-                                    term.foreground = att.terminal.foreground.clone();
-                                }
-                                // An attach only succeeds on a live terminal, so a
-                                // cached `finished` is wrong: the close path would
-                                // try to remove a live one and the core would refuse.
-                                term.state = att.terminal.state.clone();
-                                term.reason = att.terminal.reason.clone();
-                                term.exit_code = att.terminal.exit_code;
-                            }
-                            // A tab where the user `cd`'d and then started an agent only
-                            // reveals that directory on attach, so the labels are captured
-                            // here too and not only on the first subscribe.
-                            if let Some(term) = terminals
-                                .iter()
-                                .find(|t| t.address == att.terminal.address)
-                            {
-                                if let Some((address, labels)) = restore::label_update(term) {
-                                    log_debug!("captured restore labels for {address} on attach: {labels:?}");
-                                    req_counter += 1;
-                                    let _ = send_framed_rpc(
-                                        &mut writer,
-                                        req_counter,
-                                        "terminal.label",
-                                        serde_json::json!({ "terminal": address, "labels": labels }),
+                    //
+                    // Only the answer to a `terminal.attach` this client sent is one,
+                    // and the request id is the only thing that says so: a `doc.set`
+                    // that lost a version race is an error with no result, exactly
+                    // like a failed attach, on the very same channel.
+                    if !rpc_claimed {
+                        if let Some((attach_addr, answer)) =
+                            pending_attaches.take_answer(&frame.payload)
+                        {
+                            match answer {
+                                attach::AttachAnswer::Attached(att) => {
+                                    let address = att.terminal.address.clone();
+                                    log_debug!(
+                                        "AttachResult OK: channel={}, addr={}",
+                                        att.channel, address
                                     );
+                                    // Refresh what the tab strip caches: the attach is the
+                                    // only place the core's live facts reach this client,
+                                    // and the next new tab reads them when the live lookup
+                                    // cannot answer. The sidebar follows the real CWD.
+                                    if let Some(term) = terminals
+                                        .iter_mut()
+                                        .find(|t| t.address == att.terminal.address)
+                                    {
+                                        if att.terminal.cwd.is_some() {
+                                            term.cwd = att.terminal.cwd.clone();
+                                        }
+                                        if att.terminal.foreground.is_some() {
+                                            term.foreground = att.terminal.foreground.clone();
+                                        }
+                                        term.records = att.terminal.records.clone();
+                                        // An attach only succeeds on a live terminal, so a
+                                        // cached `finished` is wrong: the close path would
+                                        // try to remove a live one and the core would refuse.
+                                        term.state = att.terminal.state.clone();
+                                        term.reason = att.terminal.reason.clone();
+                                        term.exit_code = att.terminal.exit_code;
+                                    }
+                                    // A tab where the user `cd`'d and then started an agent only
+                                    // reveals that directory on attach, so the labels are captured
+                                    // here too and not only on the first subscribe.
+                                    if let Some(term) = terminals
+                                        .iter()
+                                        .find(|t| t.address == att.terminal.address)
+                                    {
+                                        let claimed = restore::sessions_claimed_by_others(
+                                            &terminals,
+                                            &term.address,
+                                        );
+                                        if let Some((address, labels)) =
+                                            restore::label_update(term, &claimed)
+                                        {
+                                            log_debug!("captured restore labels for {address} on attach: {labels:?}");
+                                            req_counter += 1;
+                                            let _ = send_framed_rpc(
+                                                &mut writer,
+                                                req_counter,
+                                                "terminal.label",
+                                                serde_json::json!({ "terminal": address, "labels": labels }),
+                                            );
+                                        }
+                                    }
+                                    sync_sidebar_root(&mut sidebar, terminals.get(active_tab_idx));
+                                    // Resize only when this client has not already imposed
+                                    // this exact size on the pane and the core has not
+                                    // changed the size behind our back. Sending it on every
+                                    // attach made pi/opencode take a resize they did not
+                                    // need and reflow their whole screen on each switch.
+                                    let t_cols = calc_term_cols(sidebar.open, &sidebar, cols);
+                                    let target = (t_cols, term_rows);
+                                    let core_size = attach::core_size(att.terminal.cols, att.terminal.rows);
+                                    if attach::needs_resize(
+                                        pane_sizes.get(&address).copied(),
+                                        target,
+                                        core_size,
+                                    ) {
+                                        let _ = writer.write_frame(&Frame::resize(att.channel, t_cols, term_rows));
+                                    }
+                                    if let Some(core) = core_size {
+                                        pane_sizes.insert(address.clone(), (target, core));
+                                    }
+                                    // Bind the channel to its own pane and play whatever the
+                                    // stream sent before this answer: the pane is sized first,
+                                    // so the replay lands at the right geometry instead of
+                                    // being laid out at the previous tab's width and
+                                    // corrected afterwards (the double layout that made pi
+                                    // duck small and then settle).
+                                    let automatic_input = att.automatic_input && app.automatic_input;
+                                    let drained = pool.bind_channel(&address, att.channel, t_cols, term_rows);
+                                    if let Some(pane) = pool.get_mut(&address) {
+                                        pane.automatic_input = automatic_input;
+                                        pane.unattachable = false;
+                                    }
+                                    if drained.bytes > 0 {
+                                        log_debug!(
+                                            "bound channel {} to {}: replayed {} early chunk(s), {} bytes",
+                                            att.channel, address, drained.frames, drained.bytes
+                                        );
+                                    }
+                                    needs_render = true;
+                                }
+                                attach::AttachAnswer::Failed(err) => {
+                                    log_debug!(
+                                        "AttachResult ERROR for {attach_addr}: code={}, msg={}",
+                                        err.code,
+                                        err.message
+                                    );
+                                    // A finished (or otherwise unattachable) terminal
+                                    // used to render as an empty viewport, which reads
+                                    // as a black pane. Show what is known about it, in
+                                    // the pane that asked for the attach and not in
+                                    // whichever tab happens to be in front now.
+                                    let term = terminals.iter().find(|t| t.address == attach_addr);
+                                    if let Some(pane) = pool.get_mut(&attach_addr) {
+                                        show_unattachable(pane, term, &err.message);
+                                        if active_addr(&terminals, active_tab_idx)
+                                            == Some(attach_addr.as_str())
+                                        {
+                                            needs_render = true;
+                                        }
+                                    }
                                 }
                             }
-                            sync_sidebar_root(&mut sidebar, terminals.get(active_tab_idx));
-                            // Resize only when this client has not already imposed
-                            // this exact size on the pane and the core has not
-                            // changed the size behind our back. Sending it on every
-                            // attach made pi/opencode take a resize they did not
-                            // need and reflow their whole screen on each switch.
-                            let t_cols = calc_term_cols(sidebar.open, &sidebar, cols);
-                            let target = (t_cols, term_rows);
-                            let core_size = attach::core_size(att.terminal.cols, att.terminal.rows);
-                            if attach::needs_resize(
-                                pane_sizes.get(&address).copied(),
-                                target,
-                                core_size,
-                            ) {
-                                let _ = writer.write_frame(&Frame::resize(att.channel, t_cols, term_rows));
-                            }
-                            if let Some(core) = core_size {
-                                pane_sizes.insert(address.clone(), (target, core));
-                            }
-                            // Bind the channel to its own pane and play whatever the
-                            // stream sent before this answer: the pane is sized first,
-                            // so the replay lands at the right geometry instead of
-                            // being laid out at the previous tab's width and
-                            // corrected afterwards (the double layout that made pi
-                            // duck small and then settle).
-                            let automatic_input = att.automatic_input && core_supports_automatic_input;
-                            let drained = pool.bind_channel(&address, att.channel, t_cols, term_rows);
-                            if let Some(pane) = pool.get_mut(&address) {
-                                pane.automatic_input = automatic_input;
-                                pane.unattachable = false;
-                            }
-                            if drained.bytes > 0 {
-                                log_debug!(
-                                    "bound channel {} to {}: replayed {} early chunk(s), {} bytes",
-                                    att.channel, address, drained.frames, drained.bytes
-                                );
-                            }
-                            needs_render = true;
-                        } else if let Some(err) = res.error {
-                            log_debug!("AttachResult ERROR: code={}, msg={}", err.code, err.message);
-                            // A finished (or otherwise unattachable) terminal used to
-                            // render as an empty viewport, which reads as a black pane.
-                            // Show what is known about it instead.
-                            let address = active_addr(&terminals, active_tab_idx).map(str::to_string);
-                            if let Some(pane) = pool.active_mut(address.as_deref()) {
-                                pane.unattachable = true;
-                                pane.last_attach_time = None;
-                                show_unattachable(&mut pane.vt, terminals.get(active_tab_idx), &err.message);
-                            }
-                            needs_render = true;
                         }
                     }
                 } else if Some(frame.channel) == events_channel && frame.kind == KIND_DATA {
@@ -1664,12 +2008,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 // `state`" on every event this machine ever
                                                 // sent, and the toast was never considered.
                                                 match serde_json::from_value::<protocol::types::StatusEvent>(data.clone()) {
-                                                    Ok(protocol::types::StatusEvent { status: Some(status), .. }) => {
+                                                    Ok(protocol::types::StatusEvent { status: Some(status), records, .. }) => {
                                                     let t_name = alert_name(&terminals, t_addr);
                                                     // Another space has no context here: this
                                                     // client only announces what it shows.
                                                     let in_scope = notify::in_scope(
-                                                        space.as_deref(),
+                                                        app.space.as_deref(),
                                                         terminal_space(&terminals, t_addr).as_deref(),
                                                     );
                                                     // A delegated terminal is part of its parent's
@@ -1694,8 +2038,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     if alert && !is_active {
                                                         unread_alerts.insert(t_addr.to_string(), true);
                                                     }
+                                                    // The status is also what first announces
+                                                    // an agent started in this tab, so it is
+                                                    // where its restore labels are captured:
+                                                    // subscribe/attach alone miss an agent the
+                                                    // user never switched away from and back to.
+                                                    // `on_status` applies the capture locally,
+                                                    // so later events do not re-send it.
+                                                    let mut captured_labels = None;
+                                                    let claimed = restore::sessions_claimed_by_others(&terminals, t_addr);
                                                     if let Some(t) = terminals.iter_mut().find(|t| t.address == t_addr) {
-                                                        t.status = Some(status);
+                                                        // The records carry the session ids the
+                                                        // core tracks for this terminal; they are
+                                                        // what pins `herdr.session` on capture.
+                                                        t.records = records;
+                                                        captured_labels = restore::on_status(t, status, &claimed);
+                                                    }
+                                                    if let Some((address, labels)) = captured_labels {
+                                                        log_debug!("captured restore labels for {address} on status: {labels:?}");
+                                                        req_counter += 1;
+                                                        let _ = send_framed_rpc(
+                                                            &mut writer,
+                                                            req_counter,
+                                                            "terminal.label",
+                                                            serde_json::json!({ "terminal": address, "labels": labels }),
+                                                        );
                                                     }
                                                     needs_render = true;
                                                     }
@@ -1736,7 +2103,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         Some("created") => {
                                             if let Some(data) = params.data {
                                                 if let Ok(t) = serde_json::from_value::<Terminal>(data) {
-                                                    let belongs = if let Some(ref sp) = space {
+                                                    // The name a tab is born with is one no
+                                                    // editor may offer again — including a
+                                                    // tab of another space, which this
+                                                    // window never draws but the core still
+                                                    // holds the name of.
+                                                    core_names_add(&mut core_names, &t);
+                                                    let belongs = if let Some(ref sp) = app.space {
                                                         t.labels.get("herdr.space").map(|v| v == sp).unwrap_or(false)
                                                     } else {
                                                         true
@@ -1763,6 +2136,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             // The core dropped it: nothing is waiting
                                             // for this address any more.
                                             pending_removals.forget(t_addr);
+                                            pending_attaches.forget_terminal(t_addr);
+                                            // Its name goes with it: the cache is what
+                                            // decides `(taken)`, and a freed name that
+                                            // stayed in it was refused for nothing.
+                                            core_names_forget(&mut core_names, t_addr);
                                             spaces_doc_dirty = true;
                                             // The pane goes with the tab: its emulator is
                                             // dropped now and its stream is closed, so a
@@ -1798,6 +2176,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             // core says, or a later close and the
                                             // restore planner both work from a
                                             // terminal that still looks alive.
+                                            // A finished terminal frees its name: the
+                                            // core keeps names unique among live ones.
+                                            core_names_forget(&mut core_names, t_addr);
                                             if let Some(t) = terminals.iter_mut().find(|t| t.address == t_addr) {
                                                 t.state = "finished".to_string();
                                                 if let Some(data) = params.data.as_ref() {
@@ -1811,8 +2192,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 t.foreground = None;
                                                 t.status = None;
                                             }
+                                            // The program exited: whatever it left on the
+                                            // grid is history nobody can scroll any more, and
+                                            // keeping it cost this pane its slot's worth of
+                                            // scrollback for the rest of the session. Retire it
+                                            // now and paint the same notice a failed attach
+                                            // paints, so the tab keeps saying what happened.
+                                            let ended = terminals
+                                                .iter()
+                                                .find(|t| t.address == t_addr)
+                                                .cloned();
+                                            if let Some(pane) = pool.get_mut(t_addr) {
+                                                show_unattachable(pane, ended.as_ref(), "exited");
+                                            }
                                             let in_scope = notify::in_scope(
-                                                space.as_deref(),
+                                                app.space.as_deref(),
                                                 terminal_space(&terminals, t_addr).as_deref(),
                                             );
                                             let subagent = notify::is_subagent(
@@ -1832,17 +2226,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             }
                                             needs_render = true;
                                         }
-                                        Some(other) => {
-                                            // `turn`, `lost`, `restarted`, ... are not used
-                                            // here, but naming them is the only way to tell
-                                            // "no event" apart from "event this client
-                                            // drops". `size` is one resize per pane and would
-                                            // only flood the log.
-                                            if other != "size" {
-                                                log_debug!("event '{other}' for {t_addr} (not handled)");
-                                            }
+                                        // `turn`, `lost`, `restarted`, ... are not used
+                                        // here, but naming them is the only way to tell
+                                        // "no event" apart from "event this client
+                                        // drops". `size` is one resize per pane and would
+                                        // only flood the log.
+                                        Some(other) if other != "size" => {
+                                            log_debug!("event '{other}' for {t_addr} (not handled)");
                                         }
-                                        None => {}
+                                        Some(_) | None => {}
                                     }
                                 }
                             }
@@ -1959,16 +2351,119 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             AppEvent::InputEvent(ev) => match ev {
+                // The create editor owns the keyboard while it is open, for the same
+                // reason the rename one does: the name is not typed into the pane.
+                CrosstermEvent::Key(key) if tab_new.is_some() => {
+                    let outcome = match tab_new.as_mut() {
+                        Some(state) => rename::handle_new_key(state, key),
+                        None => rename::NewTabOutcome::Ignored,
+                    };
+                    match outcome {
+                        rename::NewTabOutcome::Ignored => {}
+                        rename::NewTabOutcome::Updated => needs_render = true,
+                        rename::NewTabOutcome::Commit(buffer) => {
+                            match rename::commit_new_tab(&buffer, &terminals, core_names.as_ref()) {
+                                rename::NewTabCommit::Create(name) => {
+                                    // The editor closes only once the request has left:
+                                    // a failed write would otherwise drop the tab and
+                                    // the name the user typed without a line saying so.
+                                    match request_new_terminal(
+                                        &mut writer,
+                                        &terminals,
+                                        active_tab_idx,
+                                        app.space.as_deref(),
+                                        &sidebar.root_path,
+                                        &mut req_counter,
+                                        &mut pending_new_term,
+                                        name.as_deref(),
+                                        &mut select_created_until,
+                                        &mut pending_runs,
+                                    ) {
+                                        Ok(()) => tab_new = None,
+                                        // The arm repaints whatever this answered, so
+                                        // the line the bar just took on is in the very
+                                        // next frame.
+                                        Err(err) => {
+                                            report_send_failure(
+                                                &mut sidebar,
+                                                &mut bar_notice,
+                                                &err,
+                                            );
+                                        }
+                                    }
+                                }
+                                // The card says `(taken)` and nothing is created. The
+                                // name may have been freed since the last answer, and
+                                // there is no other way out of this editor: ask again,
+                                // the reply repaints the card.
+                                rename::NewTabCommit::Refused => ask_core_names(
+                                    &mut writer,
+                                    &mut req_counter,
+                                    &mut core_names_pending,
+                                ),
+                            }
+                            needs_render = true;
+                        }
+                        rename::NewTabOutcome::Cancel => {
+                            tab_new = None;
+                            needs_render = true;
+                        }
+                    }
+                }
                 // The rename editor owns the keyboard while it is open: a name
                 // like "pi" must not be typed into whatever runs in the pane.
                 CrosstermEvent::Key(key) if tab_rename.is_some() => {
-                    needs_render |= handle_rename_key(
-                        &mut tab_rename,
-                        key,
-                        &mut writer,
-                        &mut req_counter,
-                        &mut terminals,
-                    );
+                    // The editor decides; this arm is what executes the decision.
+                    let outcome = match tab_rename.as_mut() {
+                        Some(state) => rename::handle_key(state, key),
+                        None => rename::RenameOutcome::Ignored,
+                    };
+                    match outcome {
+                        rename::RenameOutcome::Ignored => {}
+                        rename::RenameOutcome::Updated => needs_render = true,
+                        rename::RenameOutcome::Commit { address, name } => {
+                            // A label that repeats another live terminal's name would
+                            // make that terminal answer for this tab: the card says
+                            // `(taken)` and Enter keeps the editor open.
+                            let shadows = tabstrip::name_is_taken(
+                                &terminals,
+                                core_names.as_ref(),
+                                Some(&address),
+                                &name,
+                            );
+                            if shadows {
+                                // Nothing is written and the card says `(taken)`; a
+                                // name freed since the answer arrived would leave no
+                                // way out of the editor, so it is asked again.
+                                ask_core_names(
+                                    &mut writer,
+                                    &mut req_counter,
+                                    &mut core_names_pending,
+                                );
+                                needs_render = true;
+                            } else {
+                            // An empty name removes the label, so the tab falls back
+                            // to its own title instead of showing nothing.
+                            let labels = tabstrip::single_label(tabstrip::NAME_LABEL, &name);
+                            req_counter += 1;
+                            let _ = send_framed_rpc(
+                                &mut writer,
+                                req_counter,
+                                "terminal.label",
+                                serde_json::json!({ "terminal": address, "labels": labels }),
+                            );
+                            if let Some(term) = terminals.iter_mut().find(|t| t.address == address) {
+                                tabstrip::apply_labels(term, &labels);
+                            }
+                            tab_rename = None;
+                            needs_render = true;
+                            }
+                        }
+                        rename::RenameOutcome::Cancel => {
+                            tab_rename = None;
+                            needs_render = true;
+                        }
+                    }
                     if tab_rename.is_none() {
                         spaces_doc_dirty = true;
                     }
@@ -1999,21 +2494,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         } else if route == sidebar::DrawerRoute::SwitchTabs {
                             if let Some(action) = keymap.handle_key(key) {
                                 match action {
-                                    Action::NextTab => {
-                                        if !terminals.is_empty() {
-                                            pending_switch =
-                                                Some((active_tab_idx + 1) % terminals.len());
-                                            needs_render = true;
-                                        }
+                                    Action::NextTab if !terminals.is_empty() => {
+                                        pending_switch =
+                                            Some((active_tab_idx + 1) % terminals.len());
+                                        needs_render = true;
                                     }
-                                    Action::PrevTab => {
-                                        if !terminals.is_empty() {
-                                            pending_switch = Some(
-                                                (active_tab_idx + terminals.len() - 1)
-                                                    % terminals.len(),
-                                            );
-                                            needs_render = true;
-                                        }
+                                    Action::PrevTab if !terminals.is_empty() => {
+                                        pending_switch = Some(
+                                            (active_tab_idx + terminals.len() - 1)
+                                                % terminals.len(),
+                                        );
+                                        needs_render = true;
                                     }
                                     _ => {}
                                 }
@@ -2119,16 +2610,65 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 }
                                 Action::NewTerminal => {
-                                    request_new_terminal(
+                                    // The name is asked before the terminal exists:
+                                    // the core has no rename, so this is the only
+                                    // moment the tab can get one.
+                                    ask_core_names(
                                         &mut writer,
-                                        &terminals,
-                                        active_tab_idx,
-                                        space.as_deref(),
-                                        &sidebar.root_path,
                                         &mut req_counter,
-                                        &mut pending_new_term,
-                                        &mut select_created_until,
+                                        &mut core_names_pending,
                                     );
+                                    tab_new = Some(rename::NewTabState::default());
+                                    // An editor owns the bar, so a drag in flight can
+                                    // never see its release: end it here or the order
+                                    // the user saw is never written.
+                                    if end_drag(&mut tab_drag, &mut terminals, &mut writer, &mut req_counter) {
+                                        spaces_doc_dirty = true;
+                                    }
+                                    needs_render = true;
+                                }
+                                Action::NewQuickTerminal => {
+                                    // The directory is the one the next tab would
+                                    // start in, so it is asked for the same way: the
+                                    // cached copy only knows where the pane started.
+                                    match terminals.get(active_tab_idx) {
+                                        Some(active) => {
+                                            req_counter += 1;
+                                            let id = req_counter;
+                                            let sent = send_framed_rpc(
+                                                &mut writer,
+                                                id,
+                                                "terminal.get",
+                                                serde_json::json!({ "terminal": active.address }),
+                                            );
+                                            match sent {
+                                                Ok(()) => {
+                                                    quick_pending.insert(id);
+                                                }
+                                                Err(err) => report_send_failure(
+                                                    &mut sidebar,
+                                                    &mut bar_notice,
+                                                    &err,
+                                                ),
+                                            }
+                                        }
+                                        // No tab to ask: the sidebar root is the best
+                                        // guess left, the same one a new tab uses.
+                                        None => {
+                                            let cwd = newterm::preferred_cwd(
+                                                None,
+                                                None,
+                                                Some(&sidebar.root_path),
+                                            )
+                                            .or_else(process_cwd);
+                                            open_quick_window(
+                                                &mut sidebar,
+                                                &mut bar_notice,
+                                                cwd.as_deref(),
+                                            );
+                                        }
+                                    }
+                                    needs_render = true;
                                 }
                                 Action::AcceptPrompt | Action::RejectPrompt => {
                                     // Only while the agent is waiting on a dialog:
@@ -2162,8 +2702,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 }
                                 Action::RenameActiveTab => {
-                                    if let Some(state) = begin_rename(&terminals, active_tab_idx) {
+                                    if let Some(state) = rename::RenameState::begin(&terminals, active_tab_idx) {
+                                        ask_core_names(
+                                            &mut writer,
+                                            &mut req_counter,
+                                            &mut core_names_pending,
+                                        );
                                         tab_rename = Some(state);
+                                        // See the create editor: a drag whose release
+                                        // the bar will swallow has to end now.
+                                        if end_drag(&mut tab_drag, &mut terminals, &mut writer, &mut req_counter) {
+                                            spaces_doc_dirty = true;
+                                        }
                                         needs_render = true;
                                     }
                                 }
@@ -2217,6 +2767,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         // The tab is gone from this client: its pane
                                         // and its stream go with it.
                                         pane_sizes.remove(&closing_addr);
+                                        pending_attaches.forget_terminal(&closing_addr);
                                         if let Some(pane) = pool.remove(&closing_addr) {
                                             if let Some(ch) = pane.channel {
                                                 log_debug!("CloseActiveTerminal: closing stream channel {}", ch);
@@ -2264,7 +2815,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     // Only the viewport rows: the tab bar row gets
                                     // repainted anyway, and starting at 1 left the
                                     // last viewport row uncleared.
-                                    let first_term_row = match tab_position {
+                                    let first_term_row = match app.tab_position {
                                         TabBarPosition::Top => 2u16,
                                         TabBarPosition::Bottom => 1u16,
                                     };
@@ -2365,58 +2916,76 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 CrosstermEvent::Mouse(mouse_event) => {
-                    let term_row_offset = match tab_position {
-                        TabBarPosition::Top => 1,
-                        TabBarPosition::Bottom => 0,
+                    let geometry = mouse::Geometry {
+                        tab_bar_row: tabstrip::tab_bar_row(app.tab_position, rows),
+                        term_row_offset: match app.tab_position {
+                            TabBarPosition::Top => 1,
+                            TabBarPosition::Bottom => 0,
+                        },
+                        sidebar_width: if sidebar.open {
+                            sidebar.effective_width(cols)
+                        } else {
+                            0
+                        },
                     };
-
-                    let sw = if sidebar.open {
-                        sidebar.effective_width(cols)
-                    } else {
-                        0
-                    };
-
-                    let tab_bar_row = tabstrip::tab_bar_row(tab_position, rows);
+                    let term_row_offset = geometry.term_row_offset;
+                    let sw = geometry.sidebar_width;
+                    let target = mouse::target(geometry, mouse_event.row, mouse_event.column);
                     let mut tab_bar_handled = false;
+
+                    // An open editor owns the bar: a click there must not open a
+                    // second editor, a second tab, nor reach the pane behind it.
+                    if target == mouse::Target::TabBar
+                        && (tab_new.is_some() || tab_rename.is_some())
+                    {
+                        tab_bar_handled = true;
+                    }
 
                     // The tab bar owns its whole row, sidebar or not: the cards
                     // are drawn across the screen width, so clicking the first
                     // ones is not a sidebar click.
-                    if mouse_event.row == tab_bar_row {
+                    if target == mouse::Target::TabBar
+                        && tab_new.is_none()
+                        && tab_rename.is_none()
+                    {
                         let click_col = mouse_event.column as usize;
-                        let display_offset = pool
-                            .active(active_addr(&terminals, active_tab_idx))
-                            .map(|pane| pane.vt.display_offset())
-                            .unwrap_or(0);
-                        let hit = |col: usize| {
-                            tabstrip::hit_test_tab(
-                                col,
-                                &terminals,
-                                active_tab_idx,
-                                &unread_alerts,
-                                display_offset,
-                            )
+                        // One bar, three things to hit: the module owns the order, and
+                        // the strip is the one that was drawn, notice and create card
+                        // included, so a click lands on the card under the pointer.
+                        let strip = renderer.strip();
+                        let tab_at = |col: usize| match mouse::tab_bar_hit(
+                            col,
+                            &terminals,
+                            &strip,
+                            cols,
+                        ) {
+                            mouse::TabBarHit::Tab(idx) => Some(idx),
+                            _ => None,
                         };
 
                         match mouse_event.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
                                 tab_bar_handled = true;
-                                match hit(click_col) {
-                                    Some(idx) => {
+                                match mouse::tab_bar_hit(click_col, &terminals, &strip, cols) {
+                                    mouse::TabBarHit::Tab(idx) => {
                                         // A second click on the same card inside the
                                         // double-click window renames it.
-                                        let double_click = last_tab_click
-                                            .map(|(at, last_idx)| {
-                                                last_idx == idx
-                                                    && at.elapsed() < Duration::from_millis(350)
-                                            })
-                                            .unwrap_or(false);
-                                        last_tab_click = Some((Instant::now(), idx));
+                                        let now = Instant::now();
+                                        let double_click =
+                                            mouse::is_double_click(last_tab_click, idx, now);
+                                        last_tab_click = Some((now, idx));
 
                                         if double_click {
-                                            if let Some(state) = begin_rename(&terminals, idx) {
+                                            if let Some(state) = rename::RenameState::begin(&terminals, idx) {
+                                                ask_core_names(
+                                                    &mut writer,
+                                                    &mut req_counter,
+                                                    &mut core_names_pending,
+                                                );
                                                 tab_rename = Some(state);
-                                                tab_drag = None;
+                                                if end_drag(&mut tab_drag, &mut terminals, &mut writer, &mut req_counter) {
+                                                    spaces_doc_dirty = true;
+                                                }
                                                 needs_render = true;
                                             }
                                         } else {
@@ -2424,71 +2993,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 pending_switch = Some(idx);
                                                 needs_render = true;
                                             }
-                                            tab_drag = Some(TabDragState {
+                                            tab_drag = Some(rename::DragState {
                                                 current_idx: idx,
                                                 start_col: mouse_event.column,
                                                 moved: false,
                                             });
                                         }
                                     }
-                                    None => {
-                                        let tabs_end = tabstrip::tabs_end_col(
-                                            &terminals,
-                                            active_tab_idx,
-                                            &unread_alerts,
-                                            display_offset,
+                                    mouse::TabBarHit::NewTab => {
+                                        // No `end_drag` here: a live drag means the
+                                        // left button is held, and the bar takes no
+                                        // clicks while an editor is open, so a drag
+                                        // can never reach this arm.
+                                        ask_core_names(
+                                            &mut writer,
+                                            &mut req_counter,
+                                            &mut core_names_pending,
                                         );
-                                        if click_col >= tabs_end
-                                            && click_col < tabs_end + tabstrip::NEW_TAB_BUTTON_WIDTH
-                                        {
-                                            request_new_terminal(
-                                                &mut writer,
-                                                &terminals,
-                                                active_tab_idx,
-                                                space.as_deref(),
-                                                &sidebar.root_path,
-                                                &mut req_counter,
-                                                &mut pending_new_term,
-                                                &mut select_created_until,
-                                            );
-                                        } else {
-                                            // The right edge of the bar answers a
-                                            // blocked agent: same layout the
-                                            // renderer used, so the click lands
-                                            // where the button was drawn.
-                                            let hint_start = tabstrip::drawn_tabs_end(
-                                                &terminals,
-                                                active_tab_idx,
-                                                &unread_alerts,
-                                                display_offset,
-                                                cols as usize,
-                                            ) + 4;
-                                            let hint = approve::hint(
-                                                &terminals,
-                                                hint_start,
-                                                cols as usize,
-                                            );
-                                            if let Some((idx, hint)) = hint {
-                                                if hint.is_button_click(click_col) {
-                                                    answer_blocked_terminal(
-                                                        &mut writer,
-                                                        &terminals,
-                                                        idx,
-                                                        &mut req_counter,
-                                                    );
-                                                    needs_render = true;
-                                                }
-                                            }
-                                        }
+                                        tab_new = Some(rename::NewTabState::default());
+                                        needs_render = true;
                                     }
+                                    mouse::TabBarHit::Approve(idx) => {
+                                        answer_blocked_terminal(
+                                            &mut writer,
+                                            &terminals,
+                                            idx,
+                                            &mut req_counter,
+                                        );
+                                        needs_render = true;
+                                    }
+                                    mouse::TabBarHit::Nothing => {}
                                 }
                             }
                             MouseEventKind::Down(MouseButton::Right) => {
-                                if let Some(idx) = hit(click_col) {
+                                if let Some(idx) = tab_at(click_col) {
                                     tab_bar_handled = true;
-                                    if let Some(state) = begin_rename(&terminals, idx) {
+                                    if let Some(state) = rename::RenameState::begin(&terminals, idx) {
+                                        ask_core_names(
+                                            &mut writer,
+                                            &mut req_counter,
+                                            &mut core_names_pending,
+                                        );
                                         tab_rename = Some(state);
-                                        tab_drag = None;
+                                        if end_drag(&mut tab_drag, &mut terminals, &mut writer, &mut req_counter) {
+                                            spaces_doc_dirty = true;
+                                        }
                                         needs_render = true;
                                     }
                                 }
@@ -2498,9 +3047,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     tab_bar_handled = true;
                                     // A click jiggles by a column; only a real drag
                                     // reorders.
-                                    let travelled = (click_col as i64 - drag.start_col as i64).abs();
-                                    if travelled >= 2 {
-                                        if let Some(target) = hit(click_col) {
+                                    if mouse::dragging(drag.start_col, mouse_event.column) {
+                                        if let Some(target) = tab_at(click_col) {
                                             if let Some(new_idx) = tabstrip::move_tab(
                                                 &mut terminals,
                                                 drag.current_idx,
@@ -2533,7 +3081,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                     if tab_bar_handled {
                         // The click belonged to the strip, not to a pane.
-                    } else if sidebar.open && mouse_event.column < sw {
+                    } else if target == mouse::Target::Sidebar {
                         match mouse_event.kind {
                             MouseEventKind::ScrollUp => {
                                 if sidebar.selected_idx > 0 {
@@ -2551,19 +3099,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             MouseEventKind::Down(MouseButton::Left) => {
                                 sidebar.focus = FocusTarget::Sidebar;
                                 let click_row = mouse_event.row.saturating_sub(term_row_offset);
-                                if click_row >= 1 {
-                                    let clicked_idx = sidebar.scroll_offset + (click_row - 1) as usize;
-                                    let flat = sidebar.flattened();
-                                    if clicked_idx < flat.len() {
-                                        if clicked_idx == sidebar.selected_idx {
-                                            if flat[clicked_idx].is_dir {
-                                                sidebar.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-                                            } else {
-                                                sidebar.focus = FocusTarget::SidebarMenu;
-                                            }
+                                let flat = sidebar.flattened();
+                                if let Some(clicked_idx) =
+                                    mouse::sidebar_row(click_row, sidebar.scroll_offset, flat.len())
+                                {
+                                    if clicked_idx == sidebar.selected_idx {
+                                        if flat[clicked_idx].is_dir {
+                                            sidebar.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
                                         } else {
-                                            sidebar.selected_idx = clicked_idx;
+                                            sidebar.focus = FocusTarget::SidebarMenu;
                                         }
+                                    } else {
+                                        sidebar.selected_idx = clicked_idx;
                                     }
                                 }
                                 needs_render = true;
@@ -2585,13 +3132,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                             // Wheel reporting inside the pane is 1-based and relative to
                             // the pane, not to the hc-tabs window.
-                            let pane_col_offset = if sidebar.open { sw as usize + 1 } else { 0 };
-                            let pane_col = (mouse_event.column as usize)
-                                .saturating_sub(pane_col_offset)
-                                .saturating_add(1) as u16;
-                            let pane_row = (mouse_event.row as usize)
-                                .saturating_sub(term_row_offset as usize)
-                                .saturating_add(1) as u16;
+                            let (pane_col, pane_row) =
+                                mouse::pane_cell(mouse_event.column, mouse_event.row, geometry);
 
                             match mouse_event.kind {
                                 MouseEventKind::ScrollUp => {
@@ -2713,6 +3255,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cols = new_cols;
                     rows = new_rows;
                     term_rows = rows.saturating_sub(1).max(1);
+                    // `conhost` shows its scrollbar again on every resize: the strip is
+                    // its window's, so it is the window's to hide again.
+                    hostwin::hide_scrollbar();
                     log_debug!("Resize event: cols={}, rows={}, term_rows={}", cols, rows, term_rows);
                     // Only the pane on screen is resized. A background tab takes the
                     // new geometry when it is switched to, so its program is not made
@@ -2742,20 +3287,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 CrosstermEvent::Paste(text) => {
-                    let address = active_addr(&terminals, active_tab_idx).map(str::to_string);
-                    let present = address
-                        .as_deref()
-                        .map(|address| pool.contains(address))
-                        .unwrap_or(false);
-                    if present {
-                        let pane = pool.active_mut(address.as_deref()).expect("the pane was just found");
-                        do_paste(&mut sidebar, &mut pane.vt, pane.channel, &mut writer, &text);
+                    // An open editor owns the keyboard, so it owns the paste too: a
+                    // name pasted while the card is up belongs in the card, not in
+                    // whatever program is running behind it.
+                    if let Some(state) = tab_new.as_mut() {
+                        needs_render |= matches!(
+                            rename::handle_new_paste(state, &text),
+                            rename::NewTabOutcome::Updated
+                        );
+                    } else if let Some(state) = tab_rename.as_mut() {
+                        needs_render |= matches!(
+                            rename::handle_paste(state, &text),
+                            rename::RenameOutcome::Updated
+                        );
                     } else {
-                        let t_cols = calc_term_cols(sidebar.open, &sidebar, cols);
-                        let pane = pool.scratch(t_cols, term_rows, &vt_tx);
-                        do_paste(&mut sidebar, &mut pane.vt, pane.channel, &mut writer, &text);
+                        let address = active_addr(&terminals, active_tab_idx).map(str::to_string);
+                        let present = address
+                            .as_deref()
+                            .map(|address| pool.contains(address))
+                            .unwrap_or(false);
+                        if present {
+                            let pane = pool.active_mut(address.as_deref()).expect("the pane was just found");
+                            do_paste(&mut sidebar, &mut pane.vt, pane.channel, &mut writer, &text);
+                        } else {
+                            let t_cols = calc_term_cols(sidebar.open, &sidebar, cols);
+                            let pane = pool.scratch(t_cols, term_rows, &vt_tx);
+                            do_paste(&mut sidebar, &mut pane.vt, pane.channel, &mut writer, &text);
+                        }
+                        needs_render = true;
                     }
-                    needs_render = true;
                 }
             },
 
@@ -2763,17 +3323,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // The pane that produced the event answers it, not whichever tab
                 // happens to be in front: a background program that asks for a reply
                 // gets it on its own stream.
-                VtEvent::PtyWrite(address, s) => {
-                    if let Some(pane) = pool.get(&address) {
-                        if let Some(ch) = pane.channel {
-                            let kind = if pane.automatic_input {
-                                KIND_AUTOMATIC_INPUT
-                            } else {
-                                KIND_DATA
-                            };
-                            let frame = Frame::new(ch, kind, s.into_bytes());
-                            let _ = writer.write_frame(&frame);
-                        }
+                VtEvent::PtyWrite(address, payload) => {
+                    if let Some(frame) = events::automatic_reply(&pool, &address, payload.into_bytes()) {
+                        let _ = writer.write_frame(&frame);
                     }
                 }
                 VtEvent::Bell(address) => {
@@ -2786,11 +3338,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 VtEvent::Title(address, title) => {
-                    if let Some(term) = terminals.iter_mut().find(|term| term.address == address) {
-                        term.title = title;
-                        // The title is what the tab card shows.
-                        needs_render = true;
-                    }
+                    // The answer says whether a live tab took it, which is also what
+                    // tells the loop to repaint the card.
+                    needs_render |= events::apply_title(&mut terminals, &address, title);
                 }
             },
 
@@ -2820,6 +3370,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
+            AppEvent::HostCaps(supported) => {
+                // Once per process, and the frame after it is already whole. A forced
+                // value is not overridden: see where it is applied.
+                log_debug!("host synchronized output: {}", supported);
+                if forced_sync.is_none() {
+                    renderer.sync_output = supported;
+                }
+            }
+
             AppEvent::PipeError(e) => {
                 eprintln!("[hc-tabs] Reader thread error: {}", e);
                 break 'main_loop;
@@ -2841,6 +3400,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 pool: &mut pool,
                                 terminals: &terminals,
                                 pane_sizes: &mut pane_sizes,
+                                pending_attaches: &mut pending_attaches,
                                 vt_tx: &vt_tx,
                                 writer: &mut writer,
                                 req_counter: &mut req_counter,
@@ -2888,7 +3448,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 }
 
-    session_lock::release(&lock_dir, space.as_deref());
+    session_lock::release(&lock_dir, app.space.as_deref());
 
     #[cfg(feature = "bench")]
     if let Some(ref path) = bench_path {
